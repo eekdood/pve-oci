@@ -78,9 +78,31 @@ python pve_oci_upgrade.py deploy \
     --image docker.io/library/nginx:2.0
 ```
 
-On upgrade, the tool saves the existing config, stops the container,
-destroys it (preserving data volumes), recreates with the new image
-and the saved config, then starts it back up.
+On upgrade, the tool:
+1. Saves the existing config to `pve-ct-<vmid>-config-backup.json`
+2. Stops the container
+3. Destroys it (old rootfs volume is cleaned up automatically)
+4. Recreates with the new image and the saved config
+5. Starts it back up
+
+If recreate fails, the tool attempts automatic recovery. If that also fails,
+it prints instructions for manual rollback using the backup file.
+
+### Upgrade with full purge
+
+For OCI containers where the rootfs is disposable, you can use `--purge-on-upgrade`
+to let Proxmox clean up all PVE-managed volumes, replication jobs, and firewall
+references during the destroy step. Bind mounts (host paths) are not affected.
+
+```bash
+python pve_oci_upgrade.py deploy \
+    --vmid 100 \
+    --image docker.io/library/nginx:2.0 \
+    --purge-on-upgrade
+```
+
+Without `--purge-on-upgrade`, only the old rootfs volume is cleaned up after
+a successful upgrade.
 
 ### Rollback
 
@@ -91,6 +113,16 @@ python pve_oci_upgrade.py rollback \
     --vmid 100 \
     --backup-file pve-ct-100-config-backup.json \
     --template local:vztmpl/nginx-1.0.tar.zst
+```
+
+Use `--no-start` to restore the container without starting it:
+
+```bash
+python pve_oci_upgrade.py rollback \
+    --vmid 100 \
+    --backup-file pve-ct-100-config-backup.json \
+    --template local:vztmpl/nginx-1.0.tar.zst \
+    --no-start
 ```
 
 ### Destroy
@@ -115,7 +147,17 @@ python pve_oci_upgrade.py destroy --vmid 100 --purge
 | `--privileged` | false | Run as privileged container |
 | `--no-start` | false | Don't auto-start after create |
 | `--no-backup` | false | Skip config backup on upgrade |
+| `--purge-on-upgrade` | false | Purge all PVE-managed volumes/refs on upgrade destroy |
+| `--poll-timeout` | 300 | Task polling timeout in seconds |
 | `--profile` | default | Credentials profile to use |
+
+## Rollback options
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--backup-file` | required | Path to the config backup JSON |
+| `--template` | required | Old template volid, e.g. `local:vztmpl/nginx-1.0.tar.zst` |
+| `--no-start` | false | Don't start the container after rollback |
 
 ## Important
 
@@ -124,3 +166,4 @@ python pve_oci_upgrade.py destroy --vmid 100 --purge
   Only host bind mounts (e.g. `/mnt/data,mp=/app/data`) survive a destroy/recreate cycle.
 - Old templates are kept (timestamped) so you can rollback.
 - Node is auto-detected. Use `--node` to override.
+- Template file extension is auto-detected after pull (handles `.tar`, `.tar.zst`, `.tar.gz`).

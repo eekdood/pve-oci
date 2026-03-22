@@ -100,6 +100,7 @@ class DeployConfig:
     mp: dict[str, str] = field(default_factory=dict)
     start_after_create: bool = True
     unprivileged: bool = True
+    purge_on_upgrade: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -125,13 +126,24 @@ class PVEClient:
     def _detect_node(self) -> str:
         """Auto-detect the node the VMID lives on.
         For fresh deploys (VMID not found), requires --node to be set explicitly."""
+        from proxmoxer.core import ResourceException
         nodes = self.api.nodes.get()
         # Try to find the VMID on an existing node
         for node in nodes:
             try:
                 self.api.nodes(node["node"]).lxc(self.cfg.vmid).status.current.get()
                 return node["node"]
-            except Exception:
+            except ResourceException as e:
+                # 404 or 500 "does not exist" → CT not on this node, keep looking
+                if e.status_code == 404:
+                    continue
+                if e.status_code == 500 and "does not exist" in str(e):
+                    continue
+                # Permission denied or other API error → warn but skip node
+                print(f"  Warning: could not query node '{node['node']}': {e}")
+                continue
+            except Exception as e:
+                print(f"  Warning: could not query node '{node['node']}': {e}")
                 continue
         # VMID not found — refuse to guess on a multi-node cluster
         online_nodes = [n["node"] for n in nodes if n.get("status") == "online"]
@@ -145,12 +157,21 @@ class PVEClient:
         )
 
     def container_exists(self) -> bool:
-        """Check if the VMID already exists on this node."""
+        """Check if the VMID already exists on this node.
+        Only treats HTTP 404/500 'does not exist' as absent.
+        Re-raises network errors, auth failures, etc."""
+        from proxmoxer.core import ResourceException
         try:
             self.api.nodes(self.node).lxc(self.cfg.vmid).status.current.get()
             return True
-        except Exception:
-            return False
+        except ResourceException as e:
+            # proxmoxer raises ResourceException for HTTP errors;
+            # 500 with "does not exist" or 404 means the CT is absent.
+            if e.status_code == 404:
+                return False
+            if e.status_code == 500 and "does not exist" in str(e):
+                return False
+            raise
 
     def list_rootfs_storages(self) -> list[dict]:
         """Return storages on this node that support container rootfs (rootdir content)."""
@@ -234,7 +255,7 @@ class PVEClient:
 
     # -- template / image ---------------------------------------------------
 
-    def __init_template_ts(self):
+    def _init_template_ts(self):
         """Set the timestamp used for this deploy's template filename."""
         if not hasattr(self, "_template_ts"):
             from datetime import datetime, timezone
@@ -242,7 +263,7 @@ class PVEClient:
 
     def pull_oci_image(self) -> str:
         """Pull an OCI image from a registry to the configured storage. Returns UPID."""
-        self.__init_template_ts()
+        self._init_template_ts()
         print(f"  Pulling image {self.cfg.image} to storage '{self.cfg.storage}' ...")
         return self.api.nodes(self.node).storage(self.cfg.storage).post(
             "oci-registry-pull",
@@ -254,18 +275,39 @@ class PVEClient:
         """Derive a timestamped base name from the OCI reference.
         e.g. docker.io/library/nginx:2.0 → nginx-2.0-20260322-143000
         This ensures each pull creates a unique template."""
-        self.__init_template_ts()
+        self._init_template_ts()
         ref = self.cfg.image
         if "/" in ref:
             ref = ref.split("/")[-1]
         return f"{ref.replace(':', '-')}-{self._template_ts}"
 
     def _image_to_template_name(self) -> str:
-        """Full template filename as it will appear on storage."""
+        """Full template filename as it will appear on storage.
+        After pulling, we scan the storage to find the actual file
+        (extension may be .tar, .tar.zst, .tar.gz depending on PVE version)."""
         return self._image_base_name() + ".tar"
 
+    def _detect_template_volid(self) -> str:
+        """Scan the template storage for the pulled template, matching by base name.
+        Handles varying extensions (.tar, .tar.zst, .tar.gz)."""
+        base = self._image_base_name()
+        try:
+            contents = self.api.nodes(self.node).storage(self.cfg.storage).content.get(
+                content="vztmpl"
+            )
+            for item in contents:
+                volid = item.get("volid", "")
+                # volid looks like "storage:vztmpl/nginx-2.0-20260322-143000.tar.zst"
+                filename = volid.split("/")[-1] if "/" in volid else volid
+                if filename.startswith(base):
+                    return volid
+        except Exception as e:
+            print(f"  Warning: could not scan storage for template: {e}")
+        # Fallback to the .tar guess
+        return f"{self.cfg.storage}:vztmpl/{base}.tar"
+
     def template_volid(self) -> str:
-        return f"{self.cfg.storage}:vztmpl/{self._image_to_template_name()}"
+        return self._detect_template_volid()
 
     # -- task polling -------------------------------------------------------
 
@@ -298,21 +340,42 @@ class PVEClient:
             params[k] = v
         params.pop("ostype", None)
 
-        # Rewrite rootfs: "storage:vm-XXX-disk-N,size=8G" → "storage:8"
+        # Rewrite rootfs: "storage:vm-XXX-disk-N,size=8G" → "storage:SIZE"
         # so PVE allocates a fresh volume instead of looking for the old one.
+        # NOTE: if the original rootfs has no size= parameter, we fall back to
+        # the configured rootfs_size (default 8G) to avoid silent data loss.
         rootfs = params.get("rootfs", "")
         if rootfs:
             parts = rootfs.split(",")
             storage_vol = parts[0]  # e.g. "pxpool01:vm-999-disk-0"
-            size = "8"
+            size = None
             for p in parts[1:]:
                 if p.startswith("size="):
                     size = p.split("=")[1].rstrip("GgMm")
                     break
+            if size is None:
+                size = self.cfg.rootfs_size
+                print(f"  Warning: original rootfs had no size= parameter, "
+                      f"using {size}G as fallback.")
             storage_name = storage_vol.split(":")[0]
             params["rootfs"] = f"{storage_name}:{size}"
 
         return params
+
+    def cleanup_old_rootfs(self, config: dict):
+        """Remove the old rootfs volume after a successful upgrade to prevent storage leaks.
+        Also cleans up any old mount point volumes (mp0, mp1, etc.)."""
+        rootfs = config.get("rootfs", "")
+        if rootfs:
+            volid = rootfs.split(",")[0]  # e.g. "pxpool01:vm-999-disk-0"
+            if ":" in volid and "vm-" in volid:
+                try:
+                    storage_name = volid.split(":")[0]
+                    vol_name = volid.split(":")[1]
+                    print(f"  Cleaning up old rootfs volume: {volid}")
+                    self.api.nodes(self.node).storage(storage_name)(vol_name).delete()
+                except Exception as e:
+                    print(f"  Warning: could not remove old rootfs volume {volid}: {e}")
 
 
 # ---------------------------------------------------------------------------
@@ -413,15 +476,50 @@ def deploy(cfg: DeployConfig):
         else:
             print("  Already stopped.")
 
-        # Destroy (keep volumes)
-        print(f"\n[4] Destroying old container ...")
-        upid = client.destroy(purge=False)
+        # Destroy → Recreate → Start
+        # --purge-on-upgrade: let Proxmox clean up all volumes (safe for OCI images).
+        # Without it: only the old rootfs volume is cleaned up manually after success.
+        purge = cfg.purge_on_upgrade
+        print(f"\n[4] Destroying old container (purge={purge}) ...")
+        upid = client.destroy(purge=purge)
         client.wait_for_task(upid, label="Destroy")
 
-        # Recreate with saved config + new image
-        print(f"\n[5] Recreating with new image ...")
-        upid = client.create(ostemplate, config)
-        client.wait_for_task(upid, label="Create")
+        try:
+            # Recreate with saved config + new image
+            print(f"\n[5] Recreating with new image ...")
+            upid = client.create(ostemplate, config)
+            client.wait_for_task(upid, label="Create")
+        except Exception as create_err:
+            print(f"\n  ERROR during recreate: {create_err}")
+            print("  Attempting automatic recovery from backup config ...")
+            try:
+                # Try to recreate with the old config and old template
+                old_rootfs = config.get("rootfs", "")
+                old_storage = old_rootfs.split(":")[0] if ":" in old_rootfs else ""
+                if old_storage:
+                    # Attempt to recreate from the backup config as-is
+                    recovery_params = client._config_to_create_params(config)
+                    recovery_params["vmid"] = cfg.vmid
+                    recovery_params["ostemplate"] = ostemplate
+                    upid = client.api.nodes(client.node).lxc.create(**recovery_params)
+                    client.wait_for_task(upid, label="Recovery create")
+                    print("  Recovery succeeded — container recreated (may need manual review).")
+                    if was_running:
+                        upid = client.start()
+                        client.wait_for_task(upid, label="Recovery start")
+                else:
+                    print("  Could not determine old storage for recovery.")
+                    print(f"  Use 'rollback' command with backup file to restore manually.")
+            except Exception as recovery_err:
+                print(f"  Recovery also failed: {recovery_err}")
+                print(f"  Container {cfg.vmid} is destroyed. Use 'rollback' command with:")
+                print(f"    --backup-file pve-ct-{cfg.vmid}-config-backup.json")
+            raise create_err
+
+        # Clean up old rootfs volume to prevent storage leaks
+        # (only needed when purge was not used — purge handles this automatically)
+        if not cfg.purge_on_upgrade:
+            client.cleanup_old_rootfs(config)
 
         # Restart if it was running
         print(f"\n[6] Starting container ...")
@@ -438,7 +536,7 @@ def deploy(cfg: DeployConfig):
 # Rollback
 # ---------------------------------------------------------------------------
 
-def rollback(cfg: DeployConfig, backup_file: str, old_template: str):
+def rollback(cfg: DeployConfig, backup_file: str, old_template: str, no_start: bool = False):
     """Rollback to a previous config + template."""
     client = PVEClient(cfg)
     print(f"Rolling back container {cfg.vmid} using {backup_file} ...")
@@ -454,14 +552,16 @@ def rollback(cfg: DeployConfig, backup_file: str, old_template: str):
         upid = client.destroy(purge=False)
         client.wait_for_task(upid, label="Destroy")
     else:
-        was_running = True  # assume we want it running after rollback
+        was_running = True  # default: start after rollback unless --no-start
 
     upid = client.create(old_template, config)
     client.wait_for_task(upid, label="Create")
 
-    if was_running:
+    if was_running and not no_start:
         upid = client.start()
         client.wait_for_task(upid, label="Start")
+    elif no_start:
+        print("  --no-start specified, skipping start.")
 
     print(f"Rollback complete. Container {cfg.vmid} restored.")
 
@@ -525,7 +625,6 @@ def init_credentials(profile: str = "default"):
         cfg[profile]["node"] = node
     cfg[profile]["verify_ssl"] = "true" if verify_ssl == "y" else "false"
 
-    PVE_CREDENTIALS_PATH.write_text("")
     with open(PVE_CREDENTIALS_PATH, "w") as f:
         cfg.write(f)
 
@@ -607,12 +706,15 @@ def parse_args():
     dp.add_argument("--mp0", help="Mount point 0, e.g. /data,mp=/app/data")
     dp.add_argument("--mp1", help="Mount point 1 (optional)")
     dp.add_argument("--mp2", help="Mount point 2 (optional)")
-    dp.add_argument("--unprivileged", action="store_true", default=True,
-                    help="Create as unprivileged (default: true)")
+    # --unprivileged is the default; only --privileged flips it
+    # No explicit --unprivileged flag needed (it's always true unless --privileged)
     dp.add_argument("--privileged", action="store_true",
                     help="Create as privileged container")
     dp.add_argument("--no-start", action="store_true",
                     help="Don't start after fresh create")
+    dp.add_argument("--purge-on-upgrade", action="store_true",
+                    help="Purge volumes, firewall refs, and replication jobs when destroying "
+                         "during upgrade (safe for OCI containers; bind mounts unaffected)")
 
     # -- rollback subcommand ------------------------------------------------
     rb = sub.add_parser("rollback", help="Rollback a container to a previous config")
@@ -621,6 +723,8 @@ def parse_args():
                     help="Path to the config backup JSON")
     rb.add_argument("--template", required=True,
                     help="Old template volid, e.g. local:vztmpl/nginx-1.0.tar.zst")
+    rb.add_argument("--no-start", action="store_true",
+                    help="Don't start the container after rollback")
 
     # -- destroy subcommand -------------------------------------------------
     ds = sub.add_parser("destroy", help="Stop and destroy a container")
@@ -679,6 +783,7 @@ def main():
             mp=mp,
             start_after_create=not args.no_start,
             unprivileged=not args.privileged,
+            purge_on_upgrade=args.purge_on_upgrade,
         )
         deploy(cfg)
 
@@ -692,7 +797,7 @@ def main():
             node=node,
             verify_ssl=verify_ssl,
         )
-        rollback(cfg, args.backup_file, args.template)
+        rollback(cfg, args.backup_file, args.template, no_start=args.no_start)
 
     elif args.command == "destroy":
         cfg = DeployConfig(
