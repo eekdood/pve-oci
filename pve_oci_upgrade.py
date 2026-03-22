@@ -319,8 +319,11 @@ class PVEClient:
             status = task.get("status", "unknown")
             if status == "stopped":
                 exitstatus = task.get("exitstatus", "")
-                if exitstatus == "OK":
-                    print(f"  {label} completed OK.")
+                if exitstatus == "OK" or exitstatus.startswith("WARNINGS"):
+                    if exitstatus.startswith("WARNINGS"):
+                        print(f"  {label} completed with warnings: {exitstatus}")
+                    else:
+                        print(f"  {label} completed OK.")
                     return
                 raise RuntimeError(f"{label} failed: {exitstatus}")
             time.sleep(self.cfg.poll_interval)
@@ -363,17 +366,15 @@ class PVEClient:
         return params
 
     def cleanup_old_rootfs(self, config: dict):
-        """Remove the old rootfs volume after a successful upgrade to prevent storage leaks.
-        Also cleans up any old mount point volumes (mp0, mp1, etc.)."""
+        """Remove the old rootfs volume after a successful upgrade to prevent storage leaks."""
         rootfs = config.get("rootfs", "")
         if rootfs:
             volid = rootfs.split(",")[0]  # e.g. "pxpool01:vm-999-disk-0"
             if ":" in volid and "vm-" in volid:
                 try:
-                    storage_name = volid.split(":")[0]
-                    vol_name = volid.split(":")[1]
                     print(f"  Cleaning up old rootfs volume: {volid}")
-                    self.api.nodes(self.node).storage(storage_name)(vol_name).delete()
+                    storage_name = volid.split(":")[0]
+                    self.api.nodes(self.node).storage(storage_name).content(volid).delete()
                 except Exception as e:
                     print(f"  Warning: could not remove old rootfs volume {volid}: {e}")
 
