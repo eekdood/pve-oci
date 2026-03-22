@@ -253,6 +253,52 @@ class PVEClient:
         print(f"  Starting container {self.cfg.vmid} ...")
         return self.api.nodes(self.node).lxc(self.cfg.vmid).status.start.post()
 
+    # -- vzdump backup/restore (safety net for upgrades) --------------------
+
+    def vzdump_backup(self, storage: str) -> str:
+        """Create a vzdump backup of the container. Returns UPID."""
+        print(f"  Creating vzdump backup of container {self.cfg.vmid} on '{storage}' ...")
+        return self.api.nodes(self.node).vzdump.create(
+            vmid=self.cfg.vmid,
+            mode="stop",
+            compress="zstd",
+            storage=storage,
+        )
+
+    def find_latest_backup(self, storage: str) -> str | None:
+        """Find the most recent vzdump backup for this VMID on the given storage."""
+        try:
+            contents = self.api.nodes(self.node).storage(storage).content.get(
+                content="backup", vmid=self.cfg.vmid
+            )
+            if not contents:
+                return None
+            contents.sort(key=lambda x: x.get("ctime", 0), reverse=True)
+            return contents[0].get("volid")
+        except Exception as e:
+            print(f"  Warning: could not list backups: {e}")
+            return None
+
+    def restore_backup(self, backup_volid: str) -> str:
+        """Restore a container from a vzdump backup. Returns UPID."""
+        print(f"  Restoring container {self.cfg.vmid} from {backup_volid} ...")
+        return self.api.nodes(self.node).lxc.create(
+            vmid=self.cfg.vmid,
+            ostemplate=backup_volid,
+            restore=1,
+        )
+
+    def delete_backup(self, backup_volid: str):
+        """Delete a vzdump backup file from storage."""
+        if not backup_volid:
+            return
+        try:
+            storage_name = backup_volid.split(":")[0]
+            print(f"  Cleaning up vzdump backup: {backup_volid}")
+            self.api.nodes(self.node).storage(storage_name).content(backup_volid).delete()
+        except Exception as e:
+            print(f"  Warning: could not remove backup {backup_volid}: {e}")
+
     # -- template / image ---------------------------------------------------
 
     def _init_template_ts(self):
@@ -477,43 +523,45 @@ def deploy(cfg: DeployConfig):
         else:
             print("  Already stopped.")
 
+        # Create a vzdump backup as a safety net before destroying
+        print(f"\n[4] Creating vzdump backup (safety net) ...")
+        backup_storage = cfg.storage  # use the same storage as templates
+        upid = client.vzdump_backup(storage=backup_storage)
+        client.wait_for_task(upid, label="Vzdump backup")
+        backup_volid = client.find_latest_backup(backup_storage)
+        if backup_volid:
+            print(f"  Backup saved: {backup_volid}")
+        else:
+            print("  Warning: could not locate backup after vzdump. Proceeding without safety net.")
+
         # Destroy → Recreate → Start
-        # --purge-on-upgrade: let Proxmox clean up all volumes (safe for OCI images).
-        # Without it: only the old rootfs volume is cleaned up manually after success.
         purge = cfg.purge_on_upgrade
-        print(f"\n[4] Destroying old container (purge={purge}) ...")
+        print(f"\n[5] Destroying old container (purge={purge}) ...")
         upid = client.destroy(purge=purge)
         client.wait_for_task(upid, label="Destroy")
 
         try:
             # Recreate with saved config + new image
-            print(f"\n[5] Recreating with new image ...")
+            print(f"\n[6] Recreating with new image ...")
             upid = client.create(ostemplate, config)
             client.wait_for_task(upid, label="Create")
         except Exception as create_err:
             print(f"\n  ERROR during recreate: {create_err}")
-            print("  Attempting automatic recovery from backup config ...")
-            try:
-                # Try to recreate with the old config and old template
-                old_rootfs = config.get("rootfs", "")
-                old_storage = old_rootfs.split(":")[0] if ":" in old_rootfs else ""
-                if old_storage:
-                    # Attempt to recreate from the backup config as-is
-                    recovery_params = client._config_to_create_params(config)
-                    recovery_params["vmid"] = cfg.vmid
-                    recovery_params["ostemplate"] = ostemplate
-                    upid = client.api.nodes(client.node).lxc.create(**recovery_params)
-                    client.wait_for_task(upid, label="Recovery create")
-                    print("  Recovery succeeded — container recreated (may need manual review).")
+            if backup_volid:
+                print("  Restoring from vzdump backup ...")
+                try:
+                    upid = client.restore_backup(backup_volid)
+                    client.wait_for_task(upid, label="Restore")
+                    print("  Restore succeeded — container is back to pre-upgrade state.")
                     if was_running:
                         upid = client.start()
-                        client.wait_for_task(upid, label="Recovery start")
-                else:
-                    print("  Could not determine old storage for recovery.")
-                    print(f"  Use 'rollback' command with backup file to restore manually.")
-            except Exception as recovery_err:
-                print(f"  Recovery also failed: {recovery_err}")
-                print(f"  Container {cfg.vmid} is destroyed. Use 'rollback' command with:")
+                        client.wait_for_task(upid, label="Start (restored)")
+                except Exception as restore_err:
+                    print(f"  Restore also failed: {restore_err}")
+                    print(f"  Vzdump backup is still available: {backup_volid}")
+                    print(f"  Manually restore with: pct restore {cfg.vmid} <backup-path>")
+            else:
+                print(f"  No vzdump backup available. Use 'rollback' command with:")
                 print(f"    --backup-file pve-ct-{cfg.vmid}-config-backup.json")
             raise create_err
 
@@ -523,12 +571,17 @@ def deploy(cfg: DeployConfig):
             client.cleanup_old_rootfs(config)
 
         # Restart if it was running
-        print(f"\n[6] Starting container ...")
+        print(f"\n[7] Starting container ...")
         if was_running:
             upid = client.start()
             client.wait_for_task(upid, label="Start")
         else:
             print("  Was stopped before upgrade, skipping start.")
+
+        # Success — clean up the vzdump backup
+        if backup_volid:
+            print(f"\n[8] Cleaning up vzdump backup ...")
+            client.delete_backup(backup_volid)
 
         print(f"\nDone. Container {cfg.vmid} upgraded to {cfg.image}")
 
@@ -590,7 +643,16 @@ def destroy_container(cfg: DeployConfig, purge: bool = False):
 
     print(f"\n[2] Destroying container {cfg.vmid} (purge={purge}) ...")
     upid = client.destroy(purge=purge)
-    client.wait_for_task(upid, label="Destroy")
+    try:
+        client.wait_for_task(upid, label="Destroy")
+    except RuntimeError as e:
+        if "No such file" in str(e) or "rbd error" in str(e) or "unable to parse" in str(e):
+            print(f"\n  Destroy failed: {e}")
+            print(f"  The container references a volume that no longer exists.")
+            print(f"  To force-remove, run on the Proxmox node:")
+            print(f"    rm /etc/pve/lxc/{cfg.vmid}.conf")
+            return
+        raise
     print(f"\nDone. Container {cfg.vmid} destroyed.")
 
 

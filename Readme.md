@@ -4,15 +4,19 @@ Deploy & upgrade OCI-based LXC containers on Proxmox VE 9.1+, no Docker needed.
 
 Single `deploy` command — creates the container if it doesn't exist, upgrades it if it does.
 
-## Setup
+## Install
 
 ```bash
-pip install -r requirements.txt
+pip install -e .
 ```
 
+This installs the `pve-oci` command globally. You can also run it directly with `python pve_oci_upgrade.py`.
+
+## Setup
+
 Create an API token in Proxmox: Datacenter → Permissions → API Tokens.
-The token needs `VM.Allocate`, `VM.Audit`, `Datastore.AllocateTemplate` privileges,
-plus `Sys.Audit` and `Sys.Modify` on `/` (required for pulling OCI images).
+The token needs `VM.Allocate`, `VM.Audit`, `Datastore.AllocateTemplate`, `Datastore.Allocate` privileges,
+plus `Sys.Audit` and `Sys.Modify` on `/` (required for pulling OCI images and vzdump backups).
 
 ## Authentication
 
@@ -20,11 +24,9 @@ Auth is resolved in this order (first wins): CLI flags → environment variables
 
 ### Credentials file (recommended)
 
-Run the init command to create `~/.pve/credentials` interactively:
-
 ```bash
-python pve_oci_upgrade.py init
-python pve_oci_upgrade.py init --profile staging   # named profile
+pve-oci init
+pve-oci init --profile staging   # named profile
 ```
 
 This creates an INI-style file at `~/.pve/credentials`:
@@ -60,7 +62,7 @@ These override values from the credentials file.
 ### First deploy (creates the container)
 
 ```bash
-python pve_oci_upgrade.py deploy \
+pve-oci deploy \
     --vmid 100 \
     --image docker.io/library/nginx:1.0 \
     --hostname my-nginx \
@@ -73,7 +75,7 @@ python pve_oci_upgrade.py deploy \
 ### Upgrade to a new version (same command)
 
 ```bash
-python pve_oci_upgrade.py deploy \
+pve-oci deploy \
     --vmid 100 \
     --image docker.io/library/nginx:2.0
 ```
@@ -81,21 +83,23 @@ python pve_oci_upgrade.py deploy \
 On upgrade, the tool:
 1. Saves the existing config to `pve-ct-<vmid>-config-backup.json`
 2. Stops the container
-3. Destroys it (old rootfs volume is cleaned up automatically)
-4. Recreates with the new image and the saved config
-5. Starts it back up
+3. Creates a vzdump backup as a safety net
+4. Destroys the old container
+5. Recreates with the new image and the saved config
+6. Starts it back up
+7. Deletes the vzdump backup on success
 
-If recreate fails, the tool attempts automatic recovery. If that also fails,
-it prints instructions for manual rollback using the backup file.
+If recreate fails, the tool automatically restores from the vzdump backup.
+The vzdump backup is only cleaned up after a fully successful upgrade.
 
 ### Upgrade with full purge
 
-For OCI containers where the rootfs is disposable, you can use `--purge-on-upgrade`
+For OCI containers where the rootfs is disposable, use `--purge-on-upgrade`
 to let Proxmox clean up all PVE-managed volumes, replication jobs, and firewall
 references during the destroy step. Bind mounts (host paths) are not affected.
 
 ```bash
-python pve_oci_upgrade.py deploy \
+pve-oci deploy \
     --vmid 100 \
     --image docker.io/library/nginx:2.0 \
     --purge-on-upgrade
@@ -109,7 +113,7 @@ a successful upgrade.
 Every upgrade saves a config backup as `pve-ct-<vmid>-config-backup.json`.
 
 ```bash
-python pve_oci_upgrade.py rollback \
+pve-oci rollback \
     --vmid 100 \
     --backup-file pve-ct-100-config-backup.json \
     --template local:vztmpl/nginx-1.0.tar.zst
@@ -118,7 +122,7 @@ python pve_oci_upgrade.py rollback \
 Use `--no-start` to restore the container without starting it:
 
 ```bash
-python pve_oci_upgrade.py rollback \
+pve-oci rollback \
     --vmid 100 \
     --backup-file pve-ct-100-config-backup.json \
     --template local:vztmpl/nginx-1.0.tar.zst \
@@ -128,14 +132,17 @@ python pve_oci_upgrade.py rollback \
 ### Destroy
 
 ```bash
-python pve_oci_upgrade.py destroy --vmid 100 --purge
+pve-oci destroy --vmid 100 --purge
 ```
+
+If destroy fails due to missing volumes (e.g. orphaned RBD references),
+the tool prints the `rm /etc/pve/lxc/<vmid>.conf` command to run on the node.
 
 ## Deploy options
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--storage` | interactive | Storage for OCI image / templates |
+| `--storage` | interactive | Storage for OCI image / templates / vzdump backups |
 | `--rootfs-storage` | interactive | Storage for container rootfs |
 | `--hostname` | image name | Container hostname |
 | `--memory` | 512 | Memory in MB |
@@ -167,3 +174,4 @@ python pve_oci_upgrade.py destroy --vmid 100 --purge
 - Old templates are kept (timestamped) so you can rollback.
 - Node is auto-detected. Use `--node` to override.
 - Template file extension is auto-detected after pull (handles `.tar`, `.tar.zst`, `.tar.gz`).
+- Upgrades create a temporary vzdump backup for safe recovery. It's automatically deleted on success.
