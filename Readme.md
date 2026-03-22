@@ -1,4 +1,4 @@
-# pve-oci-deploy
+# Deploy & upgrade OCI-based LXC containers on Proxmox
 
 Deploy & upgrade OCI-based LXC containers on Proxmox VE 9.1+, no Docker needed.
 
