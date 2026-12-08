@@ -421,18 +421,6 @@ class PVEClient:
 
         return params
 
-    def cleanup_old_rootfs(self, config: dict):
-        """Remove the old rootfs volume after a successful upgrade to prevent storage leaks."""
-        rootfs = config.get("rootfs", "")
-        if rootfs:
-            volid = rootfs.split(",")[0]  # e.g. "pxpool01:vm-999-disk-0"
-            if ":" in volid and "vm-" in volid:
-                try:
-                    print(f"  Cleaning up old rootfs volume: {volid}")
-                    storage_name = volid.split(":")[0]
-                    self.api.nodes(self.node).storage(storage_name).content(volid).delete()
-                except Exception as e:
-                    print(f"  Warning: could not remove old rootfs volume {volid}: {e}")
 
 
 # ---------------------------------------------------------------------------
@@ -577,10 +565,8 @@ def deploy(cfg: DeployConfig):
                 print(f"    --backup-file pve-ct-{cfg.vmid}-config-backup.json")
             raise create_err
 
-        # Clean up old rootfs volume to prevent storage leaks
-        # (only needed when purge was not used — purge handles this automatically)
-        if not cfg.purge_on_upgrade:
-            client.cleanup_old_rootfs(config)
+        # Proxmox destroy already freed the old rootfs. Its volume ID may now
+        # belong to the replacement, so never delete it again after recreation.
 
         # Restart if it was running
         print(f"\n[7] Starting container ...")
