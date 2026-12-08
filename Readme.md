@@ -4,6 +4,10 @@ Deploy & upgrade OCI-based LXC containers on Proxmox VE 9.1+, no Docker needed.
 
 Single `deploy` command — creates the container if it doesn't exist, upgrades it if it does.
 
+## Origin
+
+Imported from [SouravDas25's Proxmox OCI LXC Gist](https://gist.github.com/SouravDas25/a74232c38d1ff0f3deaab306f63e4c28), preserving its Git history. This repository is an independent continuation for testing and improvements.
+
 ## Install
 
 ```bash

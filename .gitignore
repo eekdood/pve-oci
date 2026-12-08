@@ -1,0 +1,25 @@
+# Local credentials and environment files
+.pve/
+.env
+.env.*
+!.env.example
+
+# Python environments and build artifacts
+.venv/
+venv/
+bin/
+include/
+lib/
+lib64/
+pyvenv.cfg
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Generated container configuration backups
+pve-ct-*-config-backup.json
+
+# macOS
+.DS_Store
