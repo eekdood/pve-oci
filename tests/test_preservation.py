@@ -42,6 +42,7 @@ class APIFixture:
         self.fail_wait = None
         self.skip_move = False
         self.backup_found = True
+        self.image_lxc = []
         self.serial = 0
         self.api = Mock()
         self.node = Mock()
@@ -112,6 +113,7 @@ class APIFixture:
         storage = config["rootfs"].split(":")[0]
         root = f"{storage}:subvol-{vmid}-disk-0"
         config["rootfs"] = root + ",size=8G"
+        config["lxc"] = copy.deepcopy(self.image_lxc)
         self.volumes[root] = "new root"
         self.configs[vmid], self.statuses[vmid] = config, "stopped"
         self.serial += 1
@@ -209,6 +211,22 @@ class PreservationTests(unittest.TestCase):
         self.assertFalse(any(k.startswith("mp") for k in replacement))
         self.assertLess(fixture.events.index(("move", 121, 120, "mp1")),
                         fixture.events.index(("start", 120)))
+
+    def test_oci_generated_lxc_settings_are_regenerated(self):
+        fixture = APIFixture()
+        fixture.image_lxc = [["lxc.init.cwd", "/app"], ["lxc.signal.halt", "SIGTERM"]]
+        fixture.configs[120].update(lxc=copy.deepcopy(fixture.image_lxc), entrypoint="node server.js")
+        fixture.run()
+        self.assertEqual(fixture.configs[120]["lxc"], fixture.image_lxc)
+
+    def test_changed_oci_lxc_settings_block_shutdown(self):
+        fixture = APIFixture()
+        fixture.configs[120].update(lxc=[["lxc.init.cwd", "/custom"]], entrypoint="node server.js")
+        fixture.image_lxc = [["lxc.init.cwd", "/app"]]
+        with self.assertRaisesRegex(RuntimeError, "different LXC runtime"):
+            fixture.run()
+        self.assertEqual(fixture.statuses[120], "running")
+        self.assertFalse(any(e[0] in {"stop", "move", "delete"} for e in fixture.events))
 
     def test_stopped_source_stays_stopped(self):
         fixture = APIFixture()

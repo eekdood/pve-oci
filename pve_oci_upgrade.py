@@ -439,6 +439,11 @@ class UpgradePreservation:
     exposes no read-only rename-feature probe; unknown backends fail closed.
     """
 
+    OCI_LXC_KEYS = {
+        "lxc.init.uid", "lxc.init.gid", "lxc.init.groups",
+        "lxc.init.cwd", "lxc.signal.halt",
+    }
+
     VM_PRIVILEGES = {
         "VM.Allocate", "VM.Audit", "VM.Backup", "VM.PowerMgmt",
         "VM.Config.Disk", "VM.Config.CPU", "VM.Config.Memory",
@@ -480,7 +485,9 @@ class UpgradePreservation:
             if config.get(key):
                 raise RuntimeError(f"Upgrade does not support {key}={config[key]}")
         if config.get("lxc"):
-            raise RuntimeError("Custom low-level lxc settings cannot be preserved by this token workflow")
+            if (not config.get("entrypoint")
+                    or any(key not in self.OCI_LXC_KEYS for key, value in config["lxc"])):
+                raise RuntimeError("Custom low-level lxc settings cannot be preserved by this token workflow")
         if config.get("hookscript") or any(re.fullmatch(r"dev\d+", k) for k in config):
             raise RuntimeError("Hook scripts and device passthrough cannot be recreated with API tokens")
         if config.get("features"):
@@ -645,6 +652,11 @@ class UpgradePreservation:
         self.task("Create holding container", lambda: self.client.api.nodes(
             self.client.node).lxc.create(**params))
         holder_config = self.get_config(self.holder)
+        # These raw settings cannot be submitted through the create API. Verify
+        # that OCI extraction regenerated them before touching the source CT.
+        if dict(holder_config.get("lxc", [])) != dict(self.config.get("lxc", [])):
+            raise RuntimeError("New image generates different LXC runtime settings; "
+                               "refusing shutdown rather than losing an override")
         self.state["holder_rootfs"] = holder_config["rootfs"].split(",", 1)[0]
         self.save("holder ready")
 
