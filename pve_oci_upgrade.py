@@ -87,6 +87,7 @@ class DeployConfig:
     node: str | None = None
     storage: str | None = None
     rootfs_storage: str | None = None
+    backup_storage: str | None = None
     verify_ssl: bool = False
     backup_config: bool = True
     poll_interval: int = 2
@@ -307,9 +308,15 @@ class PVEClient:
         try:
             storage_name = backup_volid.split(":")[0]
             print(f"  Cleaning up vzdump backup: {backup_volid}")
-            self.api.nodes(self.node).storage(storage_name).content(backup_volid).delete()
+            upid = self.api.nodes(self.node).storage(storage_name).content(backup_volid).delete()
+            if upid:
+                self.wait_for_task(upid, label="Backup cleanup")
+            contents = self.api.nodes(self.node).storage(storage_name).content.get(
+                content="backup", vmid=self.cfg.vmid)
+            if any(item.get("volid") == backup_volid for item in contents):
+                raise RuntimeError("Backup is still listed after cleanup")
         except Exception as e:
-            print(f"  Warning: could not remove backup {backup_volid}: {e}")
+            raise RuntimeError(f"Could not remove backup {backup_volid}: {e}") from e
 
     # -- template / image ---------------------------------------------------
 
@@ -474,6 +481,39 @@ class UpgradePreservation:
         pattern = cls.VOLUME_NAMES.get(backend)
         return bool(pattern and re.fullmatch(pattern.format(vmid=vmid), volume))
 
+    def resolve_backup_storage(self, storages: dict):
+        cfg = self.client.cfg
+        if cfg.backup_storage:
+            return
+        candidates = sorted(name for name, info in storages.items()
+                            if info.get("active") and "backup" in info.get("content", "").split(","))
+        # Keep existing deployments noninteractive when their template store can
+        # still hold backups. Otherwise choose an unambiguous backup-only store.
+        if cfg.storage in candidates:
+            cfg.backup_storage = cfg.storage
+        elif len(candidates) == 1:
+            cfg.backup_storage = candidates[0]
+        elif not candidates:
+            raise RuntimeError("No active backup storage on this node; configure one before upgrading")
+        elif not sys.stdin.isatty():
+            raise RuntimeError("Multiple backup storages available; specify --backup-storage: "
+                               + ", ".join(candidates))
+        else:
+            print("\n  Available backup storages:")
+            for index, name in enumerate(candidates, 1):
+                print(f"    {index}) {name}")
+            while True:
+                try:
+                    choice = int(input(f"  Select backup storage [1-{len(candidates)}]: "))
+                except (ValueError, EOFError) as error:
+                    if isinstance(error, EOFError):
+                        raise RuntimeError("Select backup storage with --backup-storage") from error
+                    continue
+                if 1 <= choice <= len(candidates):
+                    cfg.backup_storage = candidates[choice - 1]
+                    break
+        print(f"  Selected backup storage: {cfg.backup_storage}")
+
     @staticmethod
     def state_path(vmid: int) -> Path:
         return Path(f"pve-ct-{vmid}-upgrade-state.json")
@@ -580,6 +620,8 @@ class UpgradePreservation:
                for r in api.cluster.replication.get()):
             raise RuntimeError("Containers with replication jobs are not supported")
         storages = {s["storage"]: s for s in api.nodes(node).storage.get(enabled=1)}
+        self.resolve_backup_storage(storages)
+        self.state["backup_storage"] = cfg.backup_storage
 
         def storage_info(name, content, permissions):
             info = storages.get(name, {})
@@ -589,9 +631,9 @@ class UpgradePreservation:
             return info
 
         storage_info(cfg.storage, "vztmpl", {"Datastore.Audit", "Datastore.AllocateTemplate"})
-        storage_info(cfg.storage, "backup", {"Datastore.AllocateSpace"})
+        storage_info(cfg.backup_storage, "backup", {"Datastore.Audit", "Datastore.AllocateSpace"})
         self.previous_backups = {item["volid"] for item in api.nodes(node).storage(
-            cfg.storage).content.get(content="backup", vmid=cfg.vmid)}
+            cfg.backup_storage).content.get(content="backup", vmid=cfg.vmid)}
         root_storage = self.client.rootfs_storage_from_config(self.config)
         storage_info(root_storage, "rootdir", {"Datastore.AllocateSpace"})
         root_volume = self.config["rootfs"].split(",", 1)[0]
@@ -879,8 +921,8 @@ def deploy(cfg: DeployConfig):
             if client.get_status().get("status") != "stopped":
                 raise RuntimeError("Source must be stopped before backup or volume reassignment")
             print("\n[4] Creating vzdump backup (safety net) ...")
-            preservation.task("Vzdump backup", lambda: client.vzdump_backup(storage=cfg.storage))
-            backup_volid = client.find_latest_backup(cfg.storage, exclude=preservation.previous_backups)
+            preservation.task("Vzdump backup", lambda: client.vzdump_backup(storage=cfg.backup_storage))
+            backup_volid = client.find_latest_backup(cfg.backup_storage, exclude=preservation.previous_backups)
             if not backup_volid:
                 raise RuntimeError("Cannot locate completed backup; refusing volume moves and destruction")
             preservation.state["backup_volid"] = backup_volid
@@ -922,13 +964,14 @@ def deploy(cfg: DeployConfig):
             else:
                 print("  Was stopped before upgrade, skipping start.")
             preservation.cleanup_holder()
+            preservation.save("Cleaning up backup")
+            client.delete_backup(backup_volid)
             preservation.save("complete")
         except BaseException:
             # KeyboardInterrupt, timeout and a lost HTTP response must not trigger
             # destructive cleanup. A remote task might still be running.
             preservation.failure_message()
             raise
-        client.delete_backup(backup_volid)
         preservation.path.unlink()
         print(f"\nDone. Container {cfg.vmid} upgraded to {cfg.image}")
 
@@ -1110,6 +1153,9 @@ def parse_args():
                     help="Storage for OCI image / templates (interactive if omitted)")
     dp.add_argument("--rootfs-storage", default=None,
                     help="Storage for container rootfs (interactive if omitted)")
+    dp.add_argument("--backup-storage", default=None,
+                    help="Storage for upgrade backups, including PBS (defaults to template storage "
+                         "if backup-capable, otherwise selected from active backup storages)")
     dp.add_argument("--no-backup", action="store_true", help="Skip config backup on upgrade")
     dp.add_argument("--poll-timeout", type=int, default=300)
     # Create-specific options (only used for fresh deploys)
@@ -1188,6 +1234,7 @@ def main():
             node=node,
             storage=args.storage,
             rootfs_storage=args.rootfs_storage,
+            backup_storage=args.backup_storage,
             verify_ssl=verify_ssl,
             backup_config=not args.no_backup,
             poll_timeout=args.poll_timeout,

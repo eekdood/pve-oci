@@ -3,6 +3,7 @@
 Deploy & upgrade OCI-based LXC containers on Proxmox VE 9.1+, no Docker needed.
 
 Single `deploy` command — creates the container if it doesn't exist, upgrades it if it does.
+Templates, rootfs volumes, and upgrade backups can use separate storage.
 
 ## Origin
 
@@ -131,10 +132,18 @@ The script performs no SSH commands or host configuration edits.
 
 ### Supported upgrades and preflight limits
 
-Managed data mounts are supported for owned ZFS subvolumes (`zfspool`,
-`subvol-<vmid>-disk-N`) and LVM-thin logical volumes (`lvmthin`,
-`vm-<vmid>-disk-N`), including mixed-backend mounts. The API does
-not expose a read-only `rename` capability probe, so unknown backends are
+Managed data mounts are supported when they are owned volumes on:
+
+| Backend | Volume format | Validation |
+| --- | --- | --- |
+| ZFS (`zfspool`) | Subvolume | `subvol-<vmid>-disk-N` |
+| LVM-thin (`lvmthin`) | Raw logical volume | `vm-<vmid>-disk-N` |
+
+Mixed ZFS and LVM-thin data mounts are supported. Preflight checks each mount's
+backend and owner; after reassignment, the new volume ID is checked against the
+target VMID using that backend's naming rules. Rootfs storage is derived from the
+existing configuration during upgrades; `--rootfs-storage` selects it for fresh
+deployments. The API does not expose a read-only `rename` capability probe, so unknown backends are
 rejected rather than inferred from unrelated snapshot or copy capabilities.
 Every `mpN` is discovered from the saved configuration, not just `mp0..mp2`.
 
@@ -145,7 +154,7 @@ Before shutdown, upgrades reject:
 - Host bind/device mounts, device passthrough, hook scripts, and custom raw `lxc` settings.
 - Feature flags other than nesting on an unprivileged CT.
 - SDN VNets; this version checks existing local Linux/OVS bridges and their VLAN permissions.
-- Missing volumes, unsupported data-storage backends, missing privileges, or a template storage without both `vztmpl` and `backup` content.
+- Missing volumes, unsupported data-storage backends, missing privileges, or a template storage without `vztmpl`, or a selected backup storage without `backup` content.
 
 OCI-generated `lxc.init.uid`, `lxc.init.gid`, `lxc.init.groups`,
 `lxc.init.cwd`, and `lxc.signal.halt` entries are accepted for application CTs
@@ -179,6 +188,42 @@ blocks a retry from another working directory.
 For root-only containers, the script attempts backup restoration only after a
 failed create task is confirmed stopped and the CT is absent. The recovery
 record and backup are retained even after this fallback, for verification.
+
+### Separate template, backup, and rootfs storage
+
+For a fresh deployment, choose where templates and container volumes live:
+
+```bash
+pve-oci deploy --node pve2 --vmid 100 \
+    --image docker.io/library/nginx:stable \
+    --storage local --rootfs-storage local-lvm \
+    --mp0 "local-lvm:8,mp=/app/data,backup=1"
+```
+
+Then select an independent upgrade backup destination:
+
+```bash
+pve-oci deploy --vmid 100 --image docker.io/library/nginx:stable \
+    --storage local --backup-storage pbs1
+```
+
+`--backup-storage` accepts an active, backup-capable storage on the target node,
+including PBS, directory, NFS, or CIFS storage configured for backups. Template
+storage needs only `vztmpl`; rootfs/data storage needs `rootdir`. PBS cannot serve
+as template or rootfs storage. No host storage configuration is changed.
+
+When `--backup-storage` is omitted, a backup-capable template storage remains the
+default for existing command lines. If it cannot hold backups, the only active
+backup-capable storage is selected automatically. With multiple choices, an
+interactive terminal prompts; noninteractive runs fail with a list of candidates
+and require `--backup-storage`. An explicit invalid choice never silently falls
+back to another destination. Permissions, availability and content types are
+checked before shutdown.
+
+Backup discovery, recovery records, and cleanup use the selected backup storage.
+Cleanup waits for Proxmox's asynchronous deletion task and verifies the snapshot
+or archive is no longer listed. A cleanup failure keeps the recovery record and
+returns an error instead of reporting a completed upgrade.
 
 ### Upgrade with full purge
 
@@ -226,8 +271,9 @@ the tool prints the `rm /etc/pve/lxc/<vmid>.conf` command to run on the node.
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--storage` | interactive | Storage for OCI image / templates / vzdump backups |
-| `--rootfs-storage` | interactive | Storage for container rootfs |
+| `--storage` | interactive | Storage for OCI images / templates (`vztmpl` content) |
+| `--backup-storage` | automatic | Storage for upgrade backups (`backup` content), including PBS |
+| `--rootfs-storage` | interactive | Rootfs storage for fresh deployments; upgrades retain the original rootfs storage |
 | `--hostname` | image name | Container hostname |
 | `--memory` | 512 | Memory in MB |
 | `--swap` | 256 | Swap in MB |
@@ -260,5 +306,13 @@ the tool prints the `rm /etc/pve/lxc/<vmid>.conf` command to run on the node.
 - The temporary vzdump backup is removed only on a completed upgrade; failures retain it.
 - Automated tests use a stateful API model, not a live Proxmox host. Run `python -m unittest discover -s tests -v` after installing the dependencies.
 
-LVM-thin and mixed ZFS/LVM-thin preservation have stateful API regression coverage.
-Live LVM-thin validation remains outstanding; the test cluster has no LVM-thin pool.
+## Compatibility validation
+
+ZFS preservation and independent template/rootfs/PBS backup storage have been
+validated on disposable CTs through the API on Proxmox VE 9.3.1, with CIFS
+template storage, ZFS container volumes, and PBS backups. The tests verified a
+persistent data marker across upgrade and PBS restore, then removed all test
+CTs, volumes, backup snapshots, and downloaded templates. LVM-thin and mixed-backend transfers
+have stateful API regression coverage and use Proxmox's documented backend rename
+mechanism; live LVM-thin validation remains outstanding because the test cluster
+has no LVM-thin storage. Other data-volume backends remain rejected.
