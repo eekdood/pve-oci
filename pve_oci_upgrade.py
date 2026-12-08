@@ -472,6 +472,18 @@ class UpgradePreservation:
         volume, *options = value.split(",")
         return volume, dict(option.split("=", 1) for option in options)
 
+    @staticmethod
+    def environment(value: str) -> dict:
+        variables = {}
+        for entry in value.split("\0"):
+            if not entry:
+                continue
+            name, separator, setting = entry.partition("=")
+            if not name or not separator or name in variables:
+                raise ValueError("Saved environment has invalid or duplicate variable names")
+            variables[name] = setting
+        return variables
+
     def require_permissions(self, path: str, required: set, propagate: bool = False):
         permissions = self.client.api.access.permissions.get(path=path).get(path, {})
         missing = sorted(p for p in required if p not in permissions
@@ -508,6 +520,7 @@ class UpgradePreservation:
         if self.path.exists():
             raise RuntimeError(f"Unfinished upgrade: inspect {self.path}; refusing a new deployment")
         self.check_config(self.config)
+        self.environment(self.config.get("env", ""))
         api, cfg, node = self.client.api, self.client.cfg, self.client.node
         # Destroy removes CT-specific ACLs. Require inherited rights for recreation
         # and for the automatically allocated temporary CT, not a grant on /vms/120.
@@ -699,6 +712,26 @@ class UpgradePreservation:
             self.transfer(self.holder, self.client.cfg.vmid, key)
         self.save("data reattached")
 
+    def restore_environment(self):
+        """OCI extraction overwrites env; reapply saved overrides before start."""
+        saved = self.environment(self.config.get("env", ""))
+        if not saved:
+            return
+        if self.client.get_status().get("status") != "stopped":
+            raise RuntimeError("Replacement must be stopped before restoring environment")
+        current = self.get_config(self.client.cfg.vmid)
+        merged = self.environment(current.get("env", ""))
+        merged.update(saved)
+        self.save("Restoring saved environment (submitting)")
+        self.client.api.nodes(self.client.node).lxc(self.client.cfg.vmid).config.put(
+            env="\0".join(f"{name}={value}" for name, value in merged.items()),
+            digest=current["digest"],
+        )
+        restored = self.get_config(self.client.cfg.vmid)
+        if self.environment(restored.get("env", "")) != merged:
+            raise RuntimeError("Saved environment could not be verified; refusing startup")
+        self.save("saved environment restored")
+
     def cleanup_holder(self):
         if self.holder is None:
             return
@@ -867,6 +900,7 @@ def deploy(cfg: DeployConfig):
                             preservation.task("Start restored container", client.start)
                 raise
             preservation.reattach()
+            preservation.restore_environment()
             print("\n[7] Starting container ...")
             if was_running:
                 preservation.task("Start", client.start)

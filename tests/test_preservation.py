@@ -42,6 +42,7 @@ class APIFixture:
         self.fail_wait = None
         self.skip_move = False
         self.backup_found = True
+        self.image_env = "PATH=/usr/bin"
         self.image_lxc = []
         self.serial = 0
         self.api = Mock()
@@ -89,6 +90,7 @@ class APIFixture:
         if vmid not in self.endpoints:
             endpoint = self.endpoints[vmid] = Mock()
             endpoint.config.get.side_effect = lambda **kw: self.get_config(vmid)
+            endpoint.config.put.side_effect = lambda **kw: self.update(vmid, **kw)
             endpoint.status.current.get.side_effect = lambda: {"status": self.statuses[vmid]}
             endpoint.snapshot.get.side_effect = lambda: self.snapshots if vmid == 120 else []
             endpoint.pending.get.side_effect = lambda: self.pending
@@ -114,10 +116,17 @@ class APIFixture:
         root = f"{storage}:subvol-{vmid}-disk-0"
         config["rootfs"] = root + ",size=8G"
         config["lxc"] = copy.deepcopy(self.image_lxc)
+        config["env"] = self.image_env
         self.volumes[root] = "new root"
         self.configs[vmid], self.statuses[vmid] = config, "stopped"
         self.serial += 1
         return f"create-{vmid}"
+
+    def update(self, vmid, **params):
+        self.events.append(("config", vmid))
+        assert self.statuses[vmid] == "stopped"
+        assert params.pop("digest") == self.get_config(vmid)["digest"]
+        self.configs[vmid].update(params)
 
     def stop(self, vmid):
         self.events.append(("stop", vmid))
@@ -227,6 +236,34 @@ class PreservationTests(unittest.TestCase):
             fixture.run()
         self.assertEqual(fixture.statuses[120], "running")
         self.assertFalse(any(e[0] in {"stop", "move", "delete"} for e in fixture.events))
+
+    def test_saved_environment_overrides_image_defaults_before_start(self):
+        fixture = APIFixture()
+        fixture.configs[120]["env"] = "UPTIME_KUMA_PORT=80\0TOKEN=a=b"
+        fixture.image_env = "UPTIME_KUMA_PORT=3001\0NEW_DEFAULT=keep"
+        fixture.run()
+        self.assertEqual(UpgradePreservation.environment(fixture.configs[120]["env"]), {
+            "UPTIME_KUMA_PORT": "80", "TOKEN": "a=b", "NEW_DEFAULT": "keep"})
+        self.assertLess(fixture.events.index(("config", 120)), fixture.events.index(("start", 120)))
+
+    def test_environment_update_failure_preserves_recovery_state(self):
+        fixture = APIFixture()
+        fixture.configs[120]["env"] = "UPTIME_KUMA_PORT=80"
+        fixture.endpoint(120).config.put.side_effect = RuntimeError("environment update rejected")
+        with self.assertRaisesRegex(RuntimeError, "environment update rejected"):
+            fixture.run()
+        self.assertNotIn(("start", 120), fixture.events)
+        self.assertIn(121, fixture.configs)
+        self.assertIn("mp0", fixture.configs[120])
+        fixture.client.delete_backup.assert_not_called()
+        self.assertEqual(self.state()["phase"], "Restoring saved environment (submitting)")
+
+    def test_invalid_saved_environment_aborts_before_mutation(self):
+        for env in ["INVALID", "=empty-name", "DUP=1\0DUP=2"]:
+            with self.subTest(env=env):
+                fixture = APIFixture()
+                fixture.configs[120]["env"] = env
+                self.assert_rejected_before_mutation(fixture)
 
     def test_stopped_source_stays_stopped(self):
         fixture = APIFixture()

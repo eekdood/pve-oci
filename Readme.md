@@ -116,8 +116,13 @@ On upgrade, the tool:
 5. Reassigns each managed `mpN` volume to the holding CT through Proxmox's `move_volume` API.
 6. Verifies the source no longer references any data or unused volumes, then destroys it.
 7. Creates the replacement rootfs from the new OCI image, without stale `mpN` volume IDs.
-8. Reassigns the existing data volumes back, preserving their mount settings.
+8. Reassigns the existing data volumes back, preserving their mount settings, and reapplies saved environment overrides.
 9. Starts the replacement if the original was running, deletes the verified-empty holding CT, then removes the temporary backup and recovery record.
+
+Proxmox's OCI extraction replaces the create request's environment with image
+defaults. Before starting the replacement, the script merges the saved environment
+over those defaults through the config API and verifies the result. All saved
+variables take precedence; newly introduced image variables are retained.
 
 The holding CT uses the pulled OCI template and the original rootfs storage and
 size. It needs one additional root disk, but no network or running application.
