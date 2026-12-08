@@ -19,8 +19,24 @@ This installs the `pve-oci` command globally. You can also run it directly with 
 ## Setup
 
 Create an API token in Proxmox: Datacenter → Permissions → API Tokens.
-The token needs `VM.Allocate`, `VM.Audit`, `Datastore.AllocateTemplate`, `Datastore.Allocate` privileges,
-plus `Sys.Audit` and `Sys.Modify` on `/` (required for pulling OCI images and vzdump backups).
+Configure roles and ACLs so the token has the following effective privileges:
+
+| Scope | Privileges |
+| --- | --- |
+| `/vms/<vmid>` for each managed container | `VM.Allocate`, `VM.Audit`, `VM.PowerMgmt`, `VM.Backup` |
+| `/storage/<storage>` for each template, rootfs, or backup storage used | `Datastore.AllocateTemplate`, `Datastore.Allocate`, `Datastore.AllocateSpace` |
+| `/nodes/<node>` for each target node | `Sys.AccessNetwork` |
+| `/` | `Sys.Audit`, `Sys.Modify` |
+
+`VM.PowerMgmt` is needed to stop and start containers, `VM.Backup` for vzdump
+backups, and `Datastore.AllocateSpace` for allocating container storage.
+OCI registry pulls explicitly require `Sys.AccessNetwork` on the target node;
+`Sys.Modify` does not substitute for that privilege on the OCI pull endpoint.
+
+If **Privilege Separation** is enabled, assign the required permissions to both
+the token and its associated user. The token's effective permissions are the
+intersection of the user's and token's permissions. Permissions inherited from
+`/` must have propagation enabled to cover the resource paths above.
 
 ## Authentication
 
