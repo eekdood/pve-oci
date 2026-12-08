@@ -435,13 +435,18 @@ class PVEClient:
 class UpgradePreservation:
     """API-only transfer of managed data volumes, with a durable recovery record.
 
-    The first version deliberately supports owned ZFS subvolumes only. The API
+    Supports owned ZFS subvolumes and LVM-thin volumes. The API
     exposes no read-only rename-feature probe; unknown backends fail closed.
     """
 
     OCI_LXC_KEYS = {
         "lxc.init.uid", "lxc.init.gid", "lxc.init.groups",
         "lxc.init.cwd", "lxc.signal.halt",
+    }
+
+    VOLUME_NAMES = {
+        "zfspool": r"subvol-{vmid}-disk-\d+",
+        "lvmthin": r"vm-{vmid}-disk-\d+",
     }
 
     VM_PRIVILEGES = {
@@ -462,6 +467,12 @@ class UpgradePreservation:
             "holder_vmid": None, "backup_volid": None, "tasks": [],
         }
         self.previous_backups = set()
+        self.storage_types = {}
+
+    @classmethod
+    def owned_volume(cls, backend: str, volume: str, vmid: int) -> bool:
+        pattern = cls.VOLUME_NAMES.get(backend)
+        return bool(pattern and re.fullmatch(pattern.format(vmid=vmid), volume))
 
     @staticmethod
     def state_path(vmid: int) -> Path:
@@ -605,14 +616,16 @@ class UpgradePreservation:
                 raise RuntimeError(f"{key}: unsupported mount definition: {definition}")
             storage, name = volume.split(":", 1)
             info = storage_info(storage, "rootdir", {"Datastore.AllocateSpace"})
-            if info.get("type") != "zfspool" or not re.fullmatch(
-                    rf"subvol-{cfg.vmid}-disk-\d+", name):
-                raise RuntimeError(f"{key}: first preservation implementation requires an owned "
-                                   "ZFS subvolume (zfspool); this backend/volume is unsupported")
+            backend = info.get("type")
+            if not self.owned_volume(backend, name, cfg.vmid):
+                raise RuntimeError(f"{key}: preservation requires an owned ZFS subvolume "
+                                   "or LVM-thin volume; this backend/volume is unsupported")
+            self.storage_types[storage] = backend
             if volume in seen:
                 raise RuntimeError(f"{key}: the same volume is referenced more than once")
             require_volume(storage, volume)
             seen.add(volume)
+        self.state["storage_types"] = self.storage_types
         if self.mounts:
             self.holder = int(api.cluster.nextid.get())
             if self.holder == cfg.vmid:
@@ -686,9 +699,11 @@ class UpgradePreservation:
         after_source, after_target = self.get_config(source), self.get_config(target)
         new_volume, new_options = self.mount_parts(after_target.get(key, ""))
         storage = old_volume.split(":", 1)[0]
+        new_storage, _, new_name = new_volume.partition(":")
         if (key in after_source or old_volume in [v.split(",", 1)[0]
                 for k, v in after_source.items() if re.fullmatch(r"(?:mp|unused)\d+", k)]
-                or not re.fullmatch(rf"{re.escape(storage)}:subvol-{target}-disk-\d+", new_volume)
+                or new_storage != storage
+                or not self.owned_volume(self.storage_types.get(storage), new_name, target)
                 or new_options != options):
             raise RuntimeError(f"Could not verify reassignment of {key}; retained recovery state")
         self.state.setdefault("locations", {})[key] = {"vmid": target, "volume": new_volume}

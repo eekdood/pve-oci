@@ -14,17 +14,19 @@ from pve_oci_upgrade import DeployConfig, PVEClient, UpgradePreservation, deploy
 
 
 class APIFixture:
-    def __init__(self, mounts=2):
+    def __init__(self, mounts=2, backend="zfspool"):
         self.cfg = DeployConfig(host="test", token_id="test@pve!token", token_secret="unused",
                                 vmid=120, image="test/image:2", node="pve2", storage="templates")
+        self.disk_storage = "local-lvm" if backend == "lvmthin" else "local-zfs"
+        self.disk_prefix = "vm" if backend == "lvmthin" else "subvol"
         self.configs = {120: {
-            "rootfs": "local-zfs:subvol-120-disk-0,size=8G", "hostname": "kuma",
+            "rootfs": f"{self.disk_storage}:{self.disk_prefix}-120-disk-0,size=8G", "hostname": "kuma",
             "unprivileged": 1, "memory": 512, "meta": "ctime=1", "lxc": [],
             "net0": "name=eth0,bridge=vmbr0,ip=dhcp",
         }}
         for i in range(mounts):
             self.configs[120][f"mp{i}"] = (
-                f"local-zfs:subvol-120-disk-{i + 1},mp=/data{i},backup=1,size=16G")
+                f"{self.disk_storage}:{self.disk_prefix}-120-disk-{i + 1},mp=/data{i},backup=1,size=16G")
         self.original = copy.deepcopy(self.configs[120])
         self.volumes = {v.split(",")[0]: ("old root" if k == "rootfs" else f"data:{k}")
                         for k, v in self.configs[120].items() if k == "rootfs" or k.startswith("mp")}
@@ -35,7 +37,10 @@ class APIFixture:
         self.pending = []
         self.ha = []
         self.replication = []
-        self.storage_type = "zfspool"
+        self.storage_type = backend
+        self.extra_storages = []
+        self.storage_endpoints = {}
+        self.last_backup_storage = None
         self.backup_content = "vztmpl,backup"
         self.fail_move = None
         self.fail_create = False
@@ -55,13 +60,8 @@ class APIFixture:
         self.api.cluster.replication.get.side_effect = lambda: self.replication
         self.api.access.permissions.get.side_effect = self.permissions
         self.node.network.get.return_value = [{"iface": "vmbr0", "type": "bridge"}]
-        self.node.storage.get.side_effect = lambda **kw: [
-            {"storage": "templates", "type": "dir", "active": 1, "content": self.backup_content},
-            {"storage": "local-zfs", "type": self.storage_type, "active": 1, "content": "rootdir"},
-        ]
-        self.node.storage.return_value.content.get.side_effect = lambda **kw: (
-            [{"volid": v} for v in self.volumes] if kw.get("content") == "rootdir" else
-            ([{"volid": "templates:backup/120.tar.zst", "ctime": 1}] if self.backup_found and any(e[0] == "backup" for e in self.events) else []))
+        self.node.storage.get.side_effect = lambda **kw: self.storage_records()
+        self.node.storage.side_effect = self.storage_endpoint
         self.node.lxc.side_effect = self.endpoint
         self.node.lxc.create.side_effect = self.create
         self.node.vzdump.create.side_effect = self.backup
@@ -72,6 +72,33 @@ class APIFixture:
         self.client.template_volid = Mock(return_value="templates:vztmpl/image.tar")
         self.client.wait_for_task = self.wait
         self.client.delete_backup = Mock()
+
+    def storage_records(self):
+        return [
+            {"storage": "templates", "type": "dir", "active": 1, "content": self.backup_content},
+            {"storage": self.disk_storage, "type": self.storage_type, "active": 1, "content": "rootdir"},
+            *self.extra_storages,
+        ]
+
+    def storage_endpoint(self, storage):
+        if storage not in self.storage_endpoints:
+            endpoint = self.storage_endpoints[storage] = Mock()
+            endpoint.content.get.side_effect = lambda **kw: self.contents(storage, **kw)
+        return self.storage_endpoints[storage]
+
+    def contents(self, storage, **params):
+        if params.get("content") == "rootdir":
+            return [{"volid": v} for v in self.volumes if v.split(":")[0] == storage]
+        if self.backup_found and self.last_backup_storage == storage:
+            volid = (f"{storage}:backup/ct/120/2026-12-08T00:00:00Z" if storage == "pbs1"
+                     else f"{storage}:backup/120.tar.zst")
+            return [{"volid": volid, "ctime": 1}]
+        return []
+
+    def volume_id(self, storage, vmid, index):
+        backend = next(s["type"] for s in self.storage_records() if s["storage"] == storage)
+        prefix = "vm" if backend == "lvmthin" else "subvol"
+        return f"{storage}:{prefix}-{vmid}-disk-{index}"
 
     def permissions(self, path):
         privileges = UpgradePreservation.VM_PRIVILEGES | {
@@ -113,7 +140,7 @@ class APIFixture:
         assert params.get("start", 0) == 0
         config = {k: v for k, v in params.items() if k not in {"start", "ostemplate"}}
         storage = config["rootfs"].split(":")[0]
-        root = f"{storage}:subvol-{vmid}-disk-0"
+        root = self.volume_id(storage, vmid, 0)
         config["rootfs"] = root + ",size=8G"
         config["lxc"] = copy.deepcopy(self.image_lxc)
         config["env"] = self.image_env
@@ -143,6 +170,7 @@ class APIFixture:
 
     def backup(self, **params):
         self.events.append(("backup", params["vmid"]))
+        self.last_backup_storage = params["storage"]
         return "backup"
 
     def delete(self, vmid, **params):
@@ -166,7 +194,7 @@ class APIFixture:
         if not self.skip_move:
             definition = self.configs[source].pop(key)
             volume, options = definition.split(",", 1)
-            new_volume = volume.replace(f"subvol-{source}-", f"subvol-{target}-")
+            new_volume = self.volume_id(volume.split(":")[0], target, volume.rsplit("-", 1)[1])
             self.volumes[new_volume] = self.volumes.pop(volume)
             self.configs[target][key] = new_volume + "," + options
             self.serial += 1
@@ -181,7 +209,7 @@ class APIFixture:
             deploy(self.cfg)
 
 
-class PreservationTests(unittest.TestCase):
+class PreservationTestCase(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.old_cwd = os.getcwd()
@@ -204,6 +232,8 @@ class PreservationTests(unittest.TestCase):
         self.assertEqual(fixture.statuses[120], "running")
         self.assertFalse(Path("pve-ct-120-upgrade-state.json").exists())
 
+
+class PreservationTests(PreservationTestCase):
     def test_success_preserves_multiple_volumes_and_removes_empty_holder(self):
         fixture = APIFixture()
         fixture.run()
@@ -444,7 +474,7 @@ class PreservationTests(unittest.TestCase):
 
     def test_old_backup_is_not_accepted_as_this_runs_safety_backup(self):
         fixture = APIFixture()
-        fixture.node.storage.return_value.content.get.side_effect = lambda **kw: (
+        fixture.storage_endpoint("templates").content.get.side_effect = lambda **kw: (
             [{"volid": v} for v in fixture.volumes] if kw.get("content") == "rootdir" else
             [{"volid": "templates:backup/old-120.tar.zst", "ctime": 1}])
         with self.assertRaisesRegex(RuntimeError, "Cannot locate"):

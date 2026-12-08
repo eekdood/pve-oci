@@ -131,8 +131,9 @@ The script performs no SSH commands or host configuration edits.
 
 ### Supported upgrades and preflight limits
 
-This first preservation implementation supports managed data mounts only when
-they are owned ZFS subvolumes (`zfspool`, `subvol-<vmid>-disk-N`). The API does
+Managed data mounts are supported for owned ZFS subvolumes (`zfspool`,
+`subvol-<vmid>-disk-N`) and LVM-thin logical volumes (`lvmthin`,
+`vm-<vmid>-disk-N`), including mixed-backend mounts. The API does
 not expose a read-only `rename` capability probe, so unknown backends are
 rejected rather than inferred from unrelated snapshot or copy capabilities.
 Every `mpN` is discovered from the saved configuration, not just `mp0..mp2`.
@@ -251,10 +252,13 @@ the tool prints the `rm /etc/pve/lxc/<vmid>.conf` command to run on the node.
 
 ## Important
 
-- Keep persistent data on supported managed ZFS `mpN` volumes; the rootfs is replaced.
+- Keep persistent data on supported managed ZFS or LVM-thin `mpN` volumes; the rootfs is replaced.
 - `--no-backup` skips only the optional config JSON copy. The recovery record and vzdump backup remain mandatory for upgrades.
 - Old templates are kept (timestamped) so you can rollback.
 - Node is auto-detected. Use `--node` to override.
 - Template file extension is auto-detected after pull (handles `.tar`, `.tar.zst`, `.tar.gz`).
 - The temporary vzdump backup is removed only on a completed upgrade; failures retain it.
 - Automated tests use a stateful API model, not a live Proxmox host. Run `python -m unittest discover -s tests -v` after installing the dependencies.
+
+LVM-thin and mixed ZFS/LVM-thin preservation have stateful API regression coverage.
+Live LVM-thin validation remains outstanding; the test cluster has no LVM-thin pool.
