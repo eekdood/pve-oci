@@ -279,13 +279,23 @@ class PVEClient:
             print(f"  Warning: could not list backups: {e}")
             return None
 
-    def restore_backup(self, backup_volid: str) -> str:
-        """Restore a container from a vzdump backup. Returns UPID."""
+    @staticmethod
+    def rootfs_storage_from_config(config: dict) -> str:
+        """Get the original rootfs storage without falling back to local."""
+        rootfs = config.get("rootfs", "").split(",", 1)[0]
+        storage, separator, volume = rootfs.partition(":")
+        if not separator or not storage or not volume or "/" in storage:
+            raise ValueError("Cannot determine restore storage from saved rootfs configuration")
+        return storage
+
+    def restore_backup(self, backup_volid: str, storage: str) -> str:
+        """Restore a vzdump backup to the original rootfs storage. Returns UPID."""
         print(f"  Restoring container {self.cfg.vmid} from {backup_volid} ...")
         return self.api.nodes(self.node).lxc.create(
             vmid=self.cfg.vmid,
             ostemplate=backup_volid,
             restore=1,
+            storage=storage,
         )
 
     def delete_backup(self, backup_volid: str):
@@ -507,6 +517,8 @@ def deploy(cfg: DeployConfig):
         print(f"\n[2] Container {cfg.vmid} exists — upgrading ...")
 
         config = client.get_config()
+        # Resolve recovery storage before stopping or destroying the container.
+        restore_storage = client.rootfs_storage_from_config(config)
         status = client.get_status()
         was_running = status.get("status") == "running"
 
@@ -550,7 +562,7 @@ def deploy(cfg: DeployConfig):
             if backup_volid:
                 print("  Restoring from vzdump backup ...")
                 try:
-                    upid = client.restore_backup(backup_volid)
+                    upid = client.restore_backup(backup_volid, storage=restore_storage)
                     client.wait_for_task(upid, label="Restore")
                     print("  Restore succeeded — container is back to pre-upgrade state.")
                     if was_running:
@@ -559,7 +571,7 @@ def deploy(cfg: DeployConfig):
                 except Exception as restore_err:
                     print(f"  Restore also failed: {restore_err}")
                     print(f"  Vzdump backup is still available: {backup_volid}")
-                    print(f"  Manually restore with: pct restore {cfg.vmid} <backup-path>")
+                    print(f"  Manually restore with: pct restore {cfg.vmid} {backup_volid} --storage {restore_storage}")
             else:
                 print(f"  No vzdump backup available. Use 'rollback' command with:")
                 print(f"    --backup-file pve-ct-{cfg.vmid}-config-backup.json")
