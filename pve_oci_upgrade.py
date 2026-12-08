@@ -378,7 +378,7 @@ class PVEClient:
 
     # -- config translation -------------------------------------------------
 
-    SKIP_KEYS = {"digest", "lxc", "status"}
+    SKIP_KEYS = {"digest", "lxc", "status", "meta"}
     READONLY_KEYS = {"lock"}
 
     def _config_to_create_params(self, config: dict) -> dict:
