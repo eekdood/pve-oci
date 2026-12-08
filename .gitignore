@@ -20,6 +20,8 @@ dist/
 
 # Generated container configuration backups
 pve-ct-*-config-backup.json
+pve-ct-*-upgrade-state.json
+pve-ct-*-upgrade-state.json.tmp
 
 # macOS
 .DS_Store

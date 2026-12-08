@@ -23,10 +23,11 @@ Configure roles and ACLs so the token has the following effective privileges:
 
 | Scope | Privileges |
 | --- | --- |
-| `/vms/<vmid>` for each managed container | `VM.Allocate`, `VM.Audit`, `VM.PowerMgmt`, `VM.Backup` |
-| `/storage/<storage>` for each template, rootfs, or backup storage used | `Datastore.AllocateTemplate`, `Datastore.Allocate`, `Datastore.AllocateSpace` |
+| `/vms` with propagation enabled | `VM.Allocate`, `VM.Audit`, `VM.PowerMgmt`, `VM.Backup`, `VM.Config.Disk`, `VM.Config.CPU`, `VM.Config.Memory`, `VM.Config.Network`, `VM.Config.Options` |
+| `/storage/<storage>` for each template, rootfs, or backup storage used | `Datastore.AllocateTemplate`, `Datastore.Allocate`, `Datastore.AllocateSpace`, `Datastore.Audit` |
 | `/nodes/<node>` for each target node | `Sys.AccessNetwork` |
 | `/` | `Sys.Audit`, `Sys.Modify` |
+| `/sdn/zones/localnetwork/<bridge>` (or individual VLAN paths) | `SDN.Use` for networks used by the container |
 
 `VM.PowerMgmt` is needed to stop and start containers, `VM.Backup` for vzdump
 backups, and `Datastore.AllocateSpace` for allocating container storage.
@@ -37,6 +38,12 @@ If **Privilege Separation** is enabled, assign the required permissions to both
 the token and its associated user. The token's effective permissions are the
 intersection of the user's and token's permissions. Permissions inherited from
 `/` must have propagation enabled to cover the resource paths above.
+
+Upgrade preflight requires inherited VM permissions on `/vms`, including for the
+automatically allocated holding CT. A grant only on `/vms/<vmid>` is insufficient:
+Proxmox destroys that CT's ACLs during deletion. This first implementation does
+not support allocation through resource-pool-only permissions. Storage and
+network permissions are checked on their resource paths as well.
 
 ## Authentication
 
@@ -89,7 +96,7 @@ pve-oci deploy \
     --memory 512 \
     --cores 2 \
     --net0 "name=eth0,bridge=vmbr0,ip=dhcp" \
-    --mp0 "/mnt/data,mp=/app/data"
+    --mp0 "local-zfs:16,mp=/app/data,backup=1"
 ```
 
 ### Upgrade to a new version (same command)
@@ -101,36 +108,81 @@ pve-oci deploy \
 ```
 
 On upgrade, the tool:
-1. Saves the existing config to `pve-ct-<vmid>-config-backup.json`
-2. Stops the container
-3. Creates a vzdump backup as a safety net
-4. Destroys the old container
-5. Recreates with the new image and the saved config
-6. Starts it back up
-7. Deletes the vzdump backup on success
 
-If recreate fails, the tool automatically restores from the vzdump backup.
-The vzdump backup is only cleaned up after a fully successful upgrade.
+1. Checks configuration, permissions, snapshots, storage, networks, and existing recovery state.
+2. Saves the configuration and a private recovery record.
+3. Creates a stopped, networkless holding CT when managed data mounts are present.
+4. Stops the original CT and completes a vzdump backup before moving any data.
+5. Reassigns each managed `mpN` volume to the holding CT through Proxmox's `move_volume` API.
+6. Verifies the source no longer references any data or unused volumes, then destroys it.
+7. Creates the replacement rootfs from the new OCI image, without stale `mpN` volume IDs.
+8. Reassigns the existing data volumes back, preserving their mount settings.
+9. Starts the replacement if the original was running, deletes the verified-empty holding CT, then removes the temporary backup and recovery record.
+
+The holding CT uses the pulled OCI template and the original rootfs storage and
+size. It needs one additional root disk, but no network or running application.
+Volume reassignment renames existing datasets; it does not copy their contents.
+The script performs no SSH commands or host configuration edits.
+
+### Supported upgrades and preflight limits
+
+This first preservation implementation supports managed data mounts only when
+they are owned ZFS subvolumes (`zfspool`, `subvol-<vmid>-disk-N`). The API does
+not expose a read-only `rename` capability probe, so unknown backends are
+rejected rather than inferred from unrelated snapshot or copy capabilities.
+Every `mpN` is discovered from the saved configuration, not just `mp0..mp2`.
+
+Before shutdown, upgrades reject:
+
+- CT snapshots, unused volumes, pending changes, locks, protection, and templates.
+- HA or replication-managed CTs and custom CT firewall configuration.
+- Host bind/device mounts, device passthrough, hook scripts, and raw `lxc` settings.
+- Feature flags other than nesting on an unprivileged CT.
+- SDN VNets; this version checks existing local Linux/OVS bridges and their VLAN permissions.
+- Missing volumes, unsupported data-storage backends, missing privileges, or a template storage without both `vztmpl` and `backup` content.
+
+Create options for the holding CT are also checked by Proxmox before source
+shutdown. Runtime failures (for example, a full disk or an API outage) can still
+occur. Avoid concurrent manual configuration changes during an upgrade;
+reassignment uses config digests, but the destroy API does not accept a digest.
+
+### Interrupted upgrades and recovery
+
+`pve-ct-<vmid>-upgrade-state.json` records the original config, holding VMID,
+backup volume, completed volume locations, and submitted task UPIDs. It is
+written with owner-only permissions and retained on any failure, including a
+timeout or keyboard interruption. Failed or ambiguous moves never trigger
+automatic deletion of either CT or the backup. A task may still be running
+when the client loses its response: check its recorded UPID before recovery.
+
+For upgrades with managed data mounts, recovery is operator-assisted in this
+first version; there is no automatic resume command. Data may be split between
+the original/replacement CT and the holding CT after a partial transfer. Inspect
+both configs and the task results through the API before reassigning volumes.
+Do not delete the holder or restore a full backup over preserved volumes blindly.
+Keep the journal until all original data volumes are accounted for. Retrying
+`deploy` is blocked by the local record; a remotely visible holding CT also
+blocks a retry from another working directory.
+
+For root-only containers, the script attempts backup restoration only after a
+failed create task is confirmed stopped and the CT is absent. The recovery
+record and backup are retained even after this fallback, for verification.
 
 ### Upgrade with full purge
 
-For OCI containers where the rootfs is disposable, use `--purge-on-upgrade`
-to let Proxmox clean up all PVE-managed volumes, replication jobs, and firewall
-references during the destroy step. Bind mounts (host paths) are not affected.
-
-```bash
-pve-oci deploy \
-    --vmid 100 \
-    --image docker.io/library/nginx:2.0 \
-    --purge-on-upgrade
-```
-
-Without `--purge-on-upgrade`, only the old rootfs volume is cleaned up after
-a successful upgrade.
+`--purge-on-upgrade` additionally removes references such as scheduled backup
+job entries when Proxmox destroys the source CT. It does not enable preservation:
+managed data volumes are always parked before destruction, and
+`destroy-unreferenced-disks` is explicitly disabled. Proxmox destroys the old
+rootfs with or without purge, so the script never deletes its old volume ID again
+after recreation (Proxmox may have reused that ID).
 
 ### Rollback
 
-Every upgrade saves a config backup as `pve-ct-<vmid>-config-backup.json`.
+By default, upgrades save `pve-ct-<vmid>-config-backup.json`.
+Template rollback currently supports root-only containers. It refuses configs or
+current containers with data mounts/unused volumes before shutdown; use the
+preservation recovery record or a full backup restore for those containers.
 
 ```bash
 pve-oci rollback \
@@ -174,7 +226,7 @@ the tool prints the `rm /etc/pve/lxc/<vmid>.conf` command to run on the node.
 | `--privileged` | false | Run as privileged container |
 | `--no-start` | false | Don't auto-start after create |
 | `--no-backup` | false | Skip config backup on upgrade |
-| `--purge-on-upgrade` | false | Purge all PVE-managed volumes/refs on upgrade destroy |
+| `--purge-on-upgrade` | false | Remove additional source CT references during destroy; parked data volumes are preserved |
 | `--poll-timeout` | 300 | Task polling timeout in seconds |
 | `--profile` | default | Credentials profile to use |
 
@@ -188,10 +240,10 @@ the tool prints the `rm /etc/pve/lxc/<vmid>.conf` command to run on the node.
 
 ## Important
 
-- Always use bind mount points (`--mp0`) for persistent data — the rootfs gets replaced on upgrade.
-  Proxmox-managed volumes (e.g. `local-lvm:8`) are destroyed along with the container.
-  Only host bind mounts (e.g. `/mnt/data,mp=/app/data`) survive a destroy/recreate cycle.
+- Keep persistent data on supported managed ZFS `mpN` volumes; the rootfs is replaced.
+- `--no-backup` skips only the optional config JSON copy. The recovery record and vzdump backup remain mandatory for upgrades.
 - Old templates are kept (timestamped) so you can rollback.
 - Node is auto-detected. Use `--node` to override.
 - Template file extension is auto-detected after pull (handles `.tar`, `.tar.zst`, `.tar.gz`).
-- Upgrades create a temporary vzdump backup for safe recovery. It's automatically deleted on success.
+- The temporary vzdump backup is removed only on a completed upgrade; failures retain it.
+- Automated tests use a stateful API model, not a live Proxmox host. Run `python -m unittest discover -s tests -v` after installing the dependencies.

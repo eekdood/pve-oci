@@ -8,7 +8,7 @@ pve-oci-deploy: Deploy & upgrade OCI-based LXC containers on Proxmox VE 9.1+
 Usage:
     # First deploy (creates container 100)
     python pve_oci_upgrade.py deploy --vmid 100 --image docker.io/library/nginx:1.0 \
-        --hostname my-nginx --memory 512 --cores 2 --net0 "name=eth0,bridge=vmbr0,ip=dhcp"
+    --hostname my-nginx --memory 512 --cores 2 --net0 "name=eth0,bridge=vmbr0,ip=dhcp"
 
     # Upgrade to v2.0 (same command, detects existing container)
     python pve_oci_upgrade.py deploy --vmid 100 --image docker.io/library/nginx:2.0
@@ -26,6 +26,7 @@ import argparse
 import configparser
 import json
 import os
+import re
 import sys
 import time
 from dataclasses import dataclass, field
@@ -216,7 +217,7 @@ class PVEClient:
     def destroy(self, purge: bool = False) -> str:
         print(f"  Destroying container {self.cfg.vmid} (purge={purge}) ...")
         return self.api.nodes(self.node).lxc(self.cfg.vmid).delete(
-            purge=int(purge)
+            purge=int(purge), **{"destroy-unreferenced-disks": 0}
         )
 
     def create(self, ostemplate: str, config: dict) -> str:
@@ -265,12 +266,13 @@ class PVEClient:
             storage=storage,
         )
 
-    def find_latest_backup(self, storage: str) -> str | None:
+    def find_latest_backup(self, storage: str, exclude: set | None = None) -> str | None:
         """Find the most recent vzdump backup for this VMID on the given storage."""
         try:
             contents = self.api.nodes(self.node).storage(storage).content.get(
                 content="backup", vmid=self.cfg.vmid
             )
+            contents = [item for item in contents if item.get("volid") not in (exclude or set())]
             if not contents:
                 return None
             contents.sort(key=lambda x: x.get("ctime", 0), reverse=True)
@@ -410,17 +412,299 @@ class PVEClient:
             size = None
             for p in parts[1:]:
                 if p.startswith("size="):
-                    size = p.split("=")[1].rstrip("GgMm")
+                    raw_size = p.split("=", 1)[1]
+                    match = re.fullmatch(r"(\d+(?:\.\d+)?)([KMGT]?)", raw_size, re.I)
+                    if not match:
+                        raise ValueError(f"Unsupported rootfs size: {raw_size}")
+                    size_gb = float(match[1]) * {"K": 1 / 1024**2, "M": 1 / 1024,
+                                               "G": 1, "T": 1024, "": 1}[match[2].upper()]
+                    size = f"{size_gb:g}"
                     break
             if size is None:
                 size = self.cfg.rootfs_size
                 print(f"  Warning: original rootfs had no size= parameter, "
                       f"using {size}G as fallback.")
             storage_name = storage_vol.split(":")[0]
-            params["rootfs"] = f"{storage_name}:{size}"
+            options = [p for p in parts[1:] if not p.startswith("size=")]
+            params["rootfs"] = ",".join([f"{storage_name}:{size}", *options])
 
         return params
 
+
+
+class UpgradePreservation:
+    """API-only transfer of managed data volumes, with a durable recovery record.
+
+    The first version deliberately supports owned ZFS subvolumes only. The API
+    exposes no read-only rename-feature probe; unknown backends fail closed.
+    """
+
+    VM_PRIVILEGES = {
+        "VM.Allocate", "VM.Audit", "VM.Backup", "VM.PowerMgmt",
+        "VM.Config.Disk", "VM.Config.CPU", "VM.Config.Memory",
+        "VM.Config.Network", "VM.Config.Options",
+    }
+
+    def __init__(self, client: PVEClient, config: dict):
+        self.client = client
+        self.config = config
+        self.path = self.state_path(client.cfg.vmid)
+        self.mounts = {k: v for k, v in config.items() if re.fullmatch(r"mp\d+", k)}
+        self.holder = None
+        self.state = {
+            "host": client.cfg.host, "node": client.node, "vmid": client.cfg.vmid,
+            "phase": "planned", "config": config, "mounts": self.mounts,
+            "holder_vmid": None, "backup_volid": None, "tasks": [],
+        }
+        self.previous_backups = set()
+
+    @staticmethod
+    def state_path(vmid: int) -> Path:
+        return Path(f"pve-ct-{vmid}-upgrade-state.json")
+
+    @staticmethod
+    def mount_parts(value: str) -> tuple[str, dict]:
+        volume, *options = value.split(",")
+        return volume, dict(option.split("=", 1) for option in options)
+
+    def require_permissions(self, path: str, required: set, propagate: bool = False):
+        permissions = self.client.api.access.permissions.get(path=path).get(path, {})
+        missing = sorted(p for p in required if p not in permissions
+                         or (propagate and not permissions[p]))
+        if missing:
+            raise RuntimeError(f"Missing {'propagating ' if propagate else ''}permissions "
+                               f"on {path}: {', '.join(missing)}")
+
+    def check_config(self, config: dict):
+        for key in ("lock", "protection", "template"):
+            if config.get(key):
+                raise RuntimeError(f"Upgrade does not support {key}={config[key]}")
+        if config.get("lxc"):
+            raise RuntimeError("Custom low-level lxc settings cannot be preserved by this token workflow")
+        if config.get("hookscript") or any(re.fullmatch(r"dev\d+", k) for k in config):
+            raise RuntimeError("Hook scripts and device passthrough cannot be recreated with API tokens")
+        if config.get("features"):
+            features = dict(part.split("=", 1) for part in config["features"].split(","))
+            if not config.get("unprivileged") or set(features) - {"nesting"}:
+                raise RuntimeError("API-token upgrades support only nesting features on unprivileged CTs")
+        if any(re.fullmatch(r"unused\d+", k) for k in config):
+            raise RuntimeError("Remove or reattach unused volumes before upgrading; destroy deletes them")
+        snapshots = self.client.api.nodes(self.client.node).lxc(self.client.cfg.vmid).snapshot.get()
+        if any(s["name"] != "current" for s in snapshots):
+            raise RuntimeError("Containers with snapshots are not supported for volume preservation")
+        pending = self.client.api.nodes(self.client.node).lxc(self.client.cfg.vmid).pending.get()
+        if any("pending" in item or item.get("delete") for item in pending):
+            raise RuntimeError("Apply or revert pending configuration changes before upgrading")
+
+    def preflight(self):
+        """All calls here are read-only and run before shutdown or backup."""
+        if self.path.exists():
+            raise RuntimeError(f"Unfinished upgrade: inspect {self.path}; refusing a new deployment")
+        self.check_config(self.config)
+        api, cfg, node = self.client.api, self.client.cfg, self.client.node
+        # Destroy removes CT-specific ACLs. Require inherited rights for recreation
+        # and for the automatically allocated temporary CT, not a grant on /vms/120.
+        self.require_permissions("/vms", self.VM_PRIVILEGES, propagate=True)
+        self.require_permissions(f"/vms/{cfg.vmid}", self.VM_PRIVILEGES)
+        self.require_permissions("/", {"Sys.Audit", "Sys.Modify"})
+        self.require_permissions(f"/nodes/{node}", {"Sys.AccessNetwork"})
+        if api.nodes(node).lxc(cfg.vmid).firewall.rules.get():
+            raise RuntimeError("Container firewall rules are not preserved by this upgrade workflow")
+        firewall_options = api.nodes(node).lxc(cfg.vmid).firewall.options.get()
+        if any(key != "digest" for key in firewall_options):
+            raise RuntimeError("Custom container firewall options are not supported")
+        if (api.nodes(node).lxc(cfg.vmid).firewall.aliases.get()
+                or api.nodes(node).lxc(cfg.vmid).firewall.ipset.get()):
+            raise RuntimeError("Container firewall aliases/IP sets are not preserved")
+        networks = {k: dict(option.split("=", 1) for option in v.split(","))
+                    for k, v in self.config.items()
+                    if re.fullmatch(r"net\d+", k)}
+        if networks:
+            bridges = {n["iface"] for n in api.nodes(node).network.get()
+                       if n.get("type") in {"bridge", "OVSBridge"}}
+            for key, options in networks.items():
+                bridge = options.get("bridge")
+                if not bridge:
+                    continue
+                if bridge not in bridges:
+                    raise RuntimeError(f"{key}: only existing local bridges are supported; "
+                                       "SDN VNets require additional handling")
+                tags = set()
+                if options.get("tag"):
+                    tags.add(int(options["tag"]))
+                for trunk in options.get("trunks", "").split(";"):
+                    if trunk:
+                        start, _, end = trunk.partition("-")
+                        first, last = int(start), int(end or start)
+                        if not 1 <= first <= last <= 4094:
+                            raise RuntimeError(f"{key}: unsupported VLAN trunk {trunk}")
+                        tags.update(range(first, last + 1))
+                paths = [f"/sdn/zones/localnetwork/{bridge}/{tag}" for tag in tags]
+                for path in paths or [f"/sdn/zones/localnetwork/{bridge}"]:
+                    self.require_permissions(path, {"SDN.Use"})
+        if any(r.get("sid") == f"ct:{cfg.vmid}" for r in api.cluster.ha.resources.get()):
+            raise RuntimeError("HA-managed containers are not supported by destroy/recreate upgrades")
+        if any(str(r.get("guest", "")) == str(cfg.vmid)
+               or str(r.get("id", "")).startswith(f"{cfg.vmid}-")
+               for r in api.cluster.replication.get()):
+            raise RuntimeError("Containers with replication jobs are not supported")
+        storages = {s["storage"]: s for s in api.nodes(node).storage.get(enabled=1)}
+
+        def storage_info(name, content, permissions):
+            info = storages.get(name, {})
+            if not info.get("active") or content not in info.get("content", "").split(","):
+                raise RuntimeError(f"Storage '{name}' must be active and support {content} on {node}")
+            self.require_permissions(f"/storage/{name}", permissions)
+            return info
+
+        storage_info(cfg.storage, "vztmpl", {"Datastore.Audit", "Datastore.AllocateTemplate"})
+        storage_info(cfg.storage, "backup", {"Datastore.AllocateSpace"})
+        self.previous_backups = {item["volid"] for item in api.nodes(node).storage(
+            cfg.storage).content.get(content="backup", vmid=cfg.vmid)}
+        root_storage = self.client.rootfs_storage_from_config(self.config)
+        storage_info(root_storage, "rootdir", {"Datastore.AllocateSpace"})
+        root_volume = self.config["rootfs"].split(",", 1)[0]
+        if not any(p.startswith("size=") for p in self.config["rootfs"].split(",")[1:]):
+            raise RuntimeError("Saved rootfs must include its size; refusing to guess during upgrade")
+        seen = {root_volume}
+        volume_cache = {}
+
+        def require_volume(storage, volume):
+            if storage not in volume_cache:
+                volume_cache[storage] = {v["volid"] for v in api.nodes(node).storage(
+                    storage).content.get(content="rootdir", vmid=cfg.vmid)}
+            if volume not in volume_cache[storage]:
+                raise RuntimeError(f"Volume '{volume}' is not visible on {node}; refusing upgrade")
+
+        require_volume(root_storage, root_volume)
+        for key, definition in self.mounts.items():
+            volume, options = self.mount_parts(definition)
+            if volume.startswith("/"):
+                raise RuntimeError(f"{key}: host bind/device mounts cannot be recreated with API tokens")
+            if ":" not in volume or options.get("mp", "") in ("", "/"):
+                raise RuntimeError(f"{key}: unsupported mount definition: {definition}")
+            storage, name = volume.split(":", 1)
+            info = storage_info(storage, "rootdir", {"Datastore.AllocateSpace"})
+            if info.get("type") != "zfspool" or not re.fullmatch(
+                    rf"subvol-{cfg.vmid}-disk-\d+", name):
+                raise RuntimeError(f"{key}: first preservation implementation requires an owned "
+                                   "ZFS subvolume (zfspool); this backend/volume is unsupported")
+            if volume in seen:
+                raise RuntimeError(f"{key}: the same volume is referenced more than once")
+            require_volume(storage, volume)
+            seen.add(volume)
+        if self.mounts:
+            self.holder = int(api.cluster.nextid.get())
+            if self.holder == cfg.vmid:
+                raise RuntimeError("Temporary VMID conflicts with source VMID")
+            self.require_permissions(f"/vms/{self.holder}", self.VM_PRIVILEGES)
+            self.state["holder_vmid"] = self.holder
+        # Force parameter translation now, so invalid sizes fail before shutdown.
+        self.client._config_to_create_params(self.config)
+        print(f"  Preflight passed: {len(self.mounts)} managed data mount(s) to preserve")
+
+    def save(self, phase: str):
+        self.state["phase"] = phase
+        temporary = self.path.with_suffix(".json.tmp")
+        with temporary.open("w", encoding="utf-8") as handle:
+            os.chmod(temporary, 0o600)
+            json.dump(self.state, handle, indent=2)
+            handle.flush()
+            os.fsync(handle.fileno())
+        temporary.replace(self.path)
+
+    def begin(self):
+        # Exclusive creation prevents two local invocations from sharing a journal.
+        with self.path.open("x", encoding="utf-8") as handle:
+            os.chmod(self.path, 0o600)
+            json.dump(self.state, handle, indent=2)
+        self.save("planned")
+
+    def task(self, label, submit):
+        # Persist intent *before* POST: a lost response may still have started work.
+        self.save(label + " (submitting)")
+        upid = submit()
+        self.state["tasks"].append({"label": label, "upid": upid})
+        self.save(label + " (waiting)")
+        self.client.wait_for_task(upid, label=label)
+        self.save(label + " (finished)")
+
+    def get_config(self, vmid):
+        return self.client.api.nodes(self.client.node).lxc(vmid).config.get()
+
+    def prepare_holder(self, ostemplate):
+        if self.holder is None:
+            return
+        params = self.client._config_to_create_params(self.config)
+        # No network, mounts, or automatic start. Validate the saved non-network
+        # create options by using them for this otherwise disposable CT as well.
+        params = {k: v for k, v in params.items()
+                  if not re.fullmatch(r"(?:mp|net)\d+", k) and k not in {"tags", "startup"}}
+        params.update(vmid=self.holder, ostemplate=ostemplate, start=0, onboot=0,
+                      hostname=f"pve-oci-hold-{self.client.cfg.vmid}")
+        self.task("Create holding container", lambda: self.client.api.nodes(
+            self.client.node).lxc.create(**params))
+        holder_config = self.get_config(self.holder)
+        self.state["holder_rootfs"] = holder_config["rootfs"].split(",", 1)[0]
+        self.save("holder ready")
+
+    def transfer(self, source, target, key):
+        source_config, target_config = self.get_config(source), self.get_config(target)
+        old_volume, options = self.mount_parts(source_config[key])
+        if key in target_config:
+            raise RuntimeError(f"Refusing to overwrite {key} on CT {target}")
+        self.task(f"Move {key} from CT {source} to CT {target}", lambda:
+                  self.client.api.nodes(self.client.node).lxc(source).move_volume.post(**{
+                      "volume": key, "target-vmid": target, "target-volume": key,
+                      "digest": source_config["digest"], "target-digest": target_config["digest"],
+                  }))
+        after_source, after_target = self.get_config(source), self.get_config(target)
+        new_volume, new_options = self.mount_parts(after_target.get(key, ""))
+        storage = old_volume.split(":", 1)[0]
+        if (key in after_source or old_volume in [v.split(",", 1)[0]
+                for k, v in after_source.items() if re.fullmatch(r"(?:mp|unused)\d+", k)]
+                or not re.fullmatch(rf"{re.escape(storage)}:subvol-{target}-disk-\d+", new_volume)
+                or new_options != options):
+            raise RuntimeError(f"Could not verify reassignment of {key}; retained recovery state")
+        self.state.setdefault("locations", {})[key] = {"vmid": target, "volume": new_volume}
+        self.save(f"{key} verified on CT {target}")
+
+    def park(self):
+        for key in self.mounts:
+            self.transfer(self.client.cfg.vmid, self.holder, key)
+        source = self.get_config(self.client.cfg.vmid)
+        if any(re.fullmatch(r"(?:mp|unused)\d+", k) for k in source):
+            raise RuntimeError("Source still references data/unused volumes; refusing destruction")
+        self.check_config(source)
+        without_mounts = lambda config: {k: v for k, v in config.items()
+                                        if k != "digest" and k not in self.mounts}
+        if without_mounts(source) != without_mounts(self.config):
+            raise RuntimeError("Source configuration changed while parking data; refusing destruction")
+        self.save("data parked; source ready for destruction")
+
+    def reattach(self):
+        for key in self.mounts:
+            self.transfer(self.holder, self.client.cfg.vmid, key)
+        self.save("data reattached")
+
+    def cleanup_holder(self):
+        if self.holder is None:
+            return
+        config = self.get_config(self.holder)
+        if (any(re.fullmatch(r"(?:mp|unused)\d+", k) for k in config)
+                or config["rootfs"].split(",", 1)[0] != self.state["holder_rootfs"]):
+            raise RuntimeError(f"Holding CT {self.holder} is not empty; refusing to delete it")
+        self.task("Delete empty holding container", lambda:
+                  self.client.api.nodes(self.client.node).lxc(self.holder).delete(**{
+                      "purge": 0, "destroy-unreferenced-disks": 0}))
+
+    def failure_message(self):
+        print(f"  Upgrade interrupted. Recovery record: {self.path.resolve()}")
+        print(f"  CT {self.client.cfg.vmid} has been left as-is.")
+        if self.holder is not None:
+            print(f"  Holding CT {self.holder} has been left as-is.")
+        print("  Do not delete either CT or rerun deploy until recorded tasks and volume locations are checked.")
+        print("  The backup and any preserved data volumes have not been cleaned up.")
 
 
 # ---------------------------------------------------------------------------
@@ -429,8 +713,19 @@ class PVEClient:
 
 def deploy(cfg: DeployConfig):
     """Unified deploy: creates if new, upgrades if existing."""
+    if UpgradePreservation.state_path(cfg.vmid).exists():
+        raise RuntimeError(f"Unfinished upgrade: inspect {UpgradePreservation.state_path(cfg.vmid)}; "
+                           "refusing to deploy or create a fresh container")
     client = PVEClient(cfg)
     print(f"Node: {client.node}")
+
+    # Also detect the holder remotely when the local journal is unavailable
+    # (for example, a rerun from another working directory).
+    holders = [r["vmid"] for r in client.api.cluster.resources.get(type="vm")
+               if r.get("name") == f"pve-oci-hold-{cfg.vmid}"]
+    if holders:
+        raise RuntimeError(f"Holding container(s) {holders} exist for CT {cfg.vmid}; "
+                           "resolve the interrupted upgrade before deploying again")
 
     exists = client.container_exists()
 
@@ -501,88 +796,80 @@ def deploy(cfg: DeployConfig):
         client.wait_for_task(upid, label="Create")
         print(f"\nDone. Container {cfg.vmid} created from {cfg.image}")
     else:
-        # --- Upgrade existing ---
         print(f"\n[2] Container {cfg.vmid} exists — upgrading ...")
-
         config = client.get_config()
-        # Resolve recovery storage before stopping or destroying the container.
-        restore_storage = client.rootfs_storage_from_config(config)
-        status = client.get_status()
-        was_running = status.get("status") == "running"
-
+        preservation = UpgradePreservation(client, config)
+        preservation.preflight()
+        was_running = client.get_status().get("status") == "running"
+        preservation.state["was_running"] = was_running
         if cfg.backup_config:
             backup_path = Path(f"pve-ct-{cfg.vmid}-config-backup.json")
             backup_path.write_text(json.dumps(config, indent=2))
             print(f"  Config backed up to {backup_path}")
-
-        # Stop
-        print(f"\n[3] Stopping container ...")
-        if was_running:
-            upid = client.stop()
-            client.wait_for_task(upid, label="Stop")
-        else:
-            print("  Already stopped.")
-
-        # Create a vzdump backup as a safety net before destroying
-        print(f"\n[4] Creating vzdump backup (safety net) ...")
-        backup_storage = cfg.storage  # use the same storage as templates
-        upid = client.vzdump_backup(storage=backup_storage)
-        client.wait_for_task(upid, label="Vzdump backup")
-        backup_volid = client.find_latest_backup(backup_storage)
-        if backup_volid:
-            print(f"  Backup saved: {backup_volid}")
-        else:
-            print("  Warning: could not locate backup after vzdump. Proceeding without safety net.")
-
-        # Destroy → Recreate → Start
-        purge = cfg.purge_on_upgrade
-        print(f"\n[5] Destroying old container (purge={purge}) ...")
-        upid = client.destroy(purge=purge)
-        client.wait_for_task(upid, label="Destroy")
-
+        preservation.begin()
+        backup_volid = None
         try:
-            # Recreate with saved config + new image
-            print(f"\n[6] Recreating with new image ...")
-            upid = client.create(ostemplate, config)
-            client.wait_for_task(upid, label="Create")
-        except Exception as create_err:
-            print(f"\n  ERROR during recreate: {create_err}")
-            if backup_volid:
-                print("  Restoring from vzdump backup ...")
-                try:
-                    upid = client.restore_backup(backup_volid, storage=restore_storage)
-                    client.wait_for_task(upid, label="Restore")
-                    print("  Restore succeeded — container is back to pre-upgrade state.")
-                    if was_running:
-                        upid = client.start()
-                        client.wait_for_task(upid, label="Start (restored)")
-                except Exception as restore_err:
-                    print(f"  Restore also failed: {restore_err}")
-                    print(f"  Vzdump backup is still available: {backup_volid}")
-                    print(f"  Manually restore with: pct restore {cfg.vmid} {backup_volid} --storage {restore_storage}")
+            # Build the stopped, networkless holding CT before touching the source.
+            preservation.prepare_holder(ostemplate)
+            if client.get_config().get("digest") != config.get("digest"):
+                raise RuntimeError("Source configuration changed since preflight; refusing shutdown")
+            print("\n[3] Stopping container ...")
+            if was_running:
+                preservation.task("Stop", client.stop)
+            if client.get_status().get("status") != "stopped":
+                raise RuntimeError("Source must be stopped before backup or volume reassignment")
+            print("\n[4] Creating vzdump backup (safety net) ...")
+            preservation.task("Vzdump backup", lambda: client.vzdump_backup(storage=cfg.storage))
+            backup_volid = client.find_latest_backup(cfg.storage, exclude=preservation.previous_backups)
+            if not backup_volid:
+                raise RuntimeError("Cannot locate completed backup; refusing volume moves and destruction")
+            preservation.state["backup_volid"] = backup_volid
+            preservation.save("backup ready")
+            if client.get_config().get("digest") != config.get("digest"):
+                raise RuntimeError("Source configuration changed during backup; refusing volume moves")
+            preservation.park()
+            print(f"\n[5] Destroying old container (purge={cfg.purge_on_upgrade}) ...")
+            preservation.task("Destroy source", lambda: client.destroy(purge=cfg.purge_on_upgrade))
+            # Never send stale data-volume IDs to create. Reassignment will rename
+            # and attach the existing volumes after the replacement rootfs is ready.
+            create_config = {k: v for k, v in config.items() if k not in preservation.mounts}
+            print("\n[6] Recreating with new image ...")
+            try:
+                preservation.task("Create replacement", lambda: client.create(ostemplate, create_config))
+            except Exception:
+                # With managed data, avoid an automatic restore that could create
+                # duplicate mount volumes or race a still-running create task.
+                # Retain holder, backup and UPIDs for API-assisted recovery.
+                if preservation.mounts:
+                    raise
+                # Preserve the original root-only recovery path, but never race
+                # a create task whose outcome is unknown.
+                if (preservation.state["phase"] == "Create replacement (waiting)"
+                        and not client.container_exists()):
+                    last_task = preservation.state["tasks"][-1]["upid"]
+                    status = client.api.nodes(client.node).tasks(last_task).status.get()
+                    if status.get("status") == "stopped":
+                        preservation.task("Restore backup", lambda: client.restore_backup(
+                            backup_volid, storage=client.rootfs_storage_from_config(config)))
+                        if was_running:
+                            preservation.task("Start restored container", client.start)
+                raise
+            preservation.reattach()
+            print("\n[7] Starting container ...")
+            if was_running:
+                preservation.task("Start", client.start)
             else:
-                print(f"  No vzdump backup available. Use 'rollback' command with:")
-                print(f"    --backup-file pve-ct-{cfg.vmid}-config-backup.json")
-            raise create_err
-
-        # Proxmox destroy already freed the old rootfs. Its volume ID may now
-        # belong to the replacement, so never delete it again after recreation.
-
-        # Restart if it was running
-        print(f"\n[7] Starting container ...")
-        if was_running:
-            upid = client.start()
-            client.wait_for_task(upid, label="Start")
-        else:
-            print("  Was stopped before upgrade, skipping start.")
-
-        # Success — clean up the vzdump backup
-        if backup_volid:
-            print(f"\n[8] Cleaning up vzdump backup ...")
-            client.delete_backup(backup_volid)
-
+                print("  Was stopped before upgrade, skipping start.")
+            preservation.cleanup_holder()
+            preservation.save("complete")
+        except BaseException:
+            # KeyboardInterrupt, timeout and a lost HTTP response must not trigger
+            # destructive cleanup. A remote task might still be running.
+            preservation.failure_message()
+            raise
+        client.delete_backup(backup_volid)
+        preservation.path.unlink()
         print(f"\nDone. Container {cfg.vmid} upgraded to {cfg.image}")
-
 
 # ---------------------------------------------------------------------------
 # Rollback
@@ -595,7 +882,15 @@ def rollback(cfg: DeployConfig, backup_file: str, old_template: str, no_start: b
 
     config = json.loads(Path(backup_file).read_text())
 
+    if UpgradePreservation.state_path(cfg.vmid).exists():
+        raise RuntimeError("Unfinished upgrade: resolve its recovery record before rollback")
+    if any(re.fullmatch(r"mp\d+", k) for k in config):
+        raise RuntimeError("Template rollback with data mounts is not supported; use the preserved "
+                           "volumes/recovery record or restore a full backup")
     if client.container_exists():
+        current = client.get_config()
+        if any(re.fullmatch(r"(?:mp|unused)\d+", k) for k in current):
+            raise RuntimeError("Rollback would destroy data volumes; refusing before shutdown")
         status = client.get_status()
         was_running = status.get("status") == "running"
         if was_running:
@@ -775,7 +1070,7 @@ def parse_args():
                     help="Don't start after fresh create")
     dp.add_argument("--purge-on-upgrade", action="store_true",
                     help="Purge volumes, firewall refs, and replication jobs when destroying "
-                         "during upgrade (safe for OCI containers; bind mounts unaffected)")
+                         "during upgrade (preserved data volumes remain on the holding CT)")
 
     # -- rollback subcommand ------------------------------------------------
     rb = sub.add_parser("rollback", help="Rollback a container to a previous config")

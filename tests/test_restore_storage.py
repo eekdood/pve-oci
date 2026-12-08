@@ -23,6 +23,14 @@ class RestoreStorageTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     PVEClient.rootfs_storage_from_config(config)
 
+    def test_replacement_rootfs_preserves_options_and_converts_size_units(self):
+        client = object.__new__(PVEClient)
+        for size, expected in [("512M", "0.5"), ("8G", "8"), ("1T", "1024")]:
+            with self.subTest(size=size):
+                config = {"rootfs": f"local-zfs:subvol-120-disk-0,size={size},acl=1"}
+                self.assertEqual(client._config_to_create_params(config)["rootfs"],
+                                 f"local-zfs:{expected},acl=1")
+
     def test_restore_request_includes_destination_storage(self):
         client = object.__new__(PVEClient)
         client.cfg = Mock(vmid=120)
