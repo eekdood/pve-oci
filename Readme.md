@@ -308,11 +308,38 @@ the tool prints the `rm /etc/pve/lxc/<vmid>.conf` command to run on the node.
 
 ## Compatibility validation
 
-ZFS preservation and independent template/rootfs/PBS backup storage have been
-validated on disposable CTs through the API on Proxmox VE 9.3.1, with CIFS
-template storage, ZFS container volumes, and PBS backups. The tests verified a
-persistent data marker across upgrade and PBS restore, then removed all test
-CTs, volumes, backup snapshots, and downloaded templates. LVM-thin and mixed-backend transfers
-have stateful API regression coverage and use Proxmox's documented backend rename
-mechanism; live LVM-thin validation remains outstanding because the test cluster
-has no LVM-thin storage. Other data-volume backends remain rejected.
+Live API tests on Proxmox VE 9.3.1 (2026-12-08) verified these layouts with
+CIFS template storage and independent PBS backups:
+
+| Rootfs | Managed data volume | Upgrade and data marker | PBS restore and data marker |
+| --- | --- | --- | --- |
+| ZFS | ZFS | Passed | Passed |
+| LVM-thin | LVM-thin | Passed | Passed |
+| ZFS | LVM-thin | Passed | Passed |
+| LVM-thin | ZFS | Passed | Passed |
+
+The three LVM-thin control cases used a real thin pool on a temporary file-backed
+loop device, with 1 GiB root filesystems. The updater used the normal Proxmox API
+for CT creation, backup, volume reassignment, recreation and configuration. The
+fixtures verified a random marker in the data volume after upgrade and after
+PBS restore, as well as preservation of an environment variable. No updater
+code changes were required by these tests.
+
+An earlier USB-backed fixture produced ext4 inode/bitmap checksum errors and
+fresh-rootfs mount failures. Its ZFS-root/LVM-thin-data transfer case passed,
+but the USB fixture as a whole was not a clean validation result. Four small
+raw write/read-back probes passed; those do not establish whole-drive health.
+The file-backed control produced no storage errors in the kernel log. The USB
+hardware/controller cause was not conclusively diagnosed, and no filesystem
+integrity checks were disabled to make the tests pass.
+
+All disposable CTs, data volumes, PBS snapshots and downloaded test templates
+were removed. The temporary storage entries, thin pools, VGs/PVs, loop mapping,
+backing file and test VG metadata backups were also removed. The host boot ID
+and the existing Kuma PID remained unchanged. Fixture provisioning/cleanup used
+privileged host commands where needed; those commands are not part of the
+API-only updater.
+
+Other managed data-volume backends remain rejected. Stateful API tests cover
+backend-specific ownership validation, mixed mounts and failure paths in
+addition to the live checks above.
